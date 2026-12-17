@@ -1,0 +1,11 @@
+[package]
+name = "court-predict"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tennis_route = { package = "tennis-route-core", path = "../endurance60/rpm120/evidence/lab-build/eea8258824d826e8bd16eca1c1c18ca71460dac541e5f51c25d99a3ee7287a6b/src/core" }
+
+[profile.release]
+overflow-checks = true

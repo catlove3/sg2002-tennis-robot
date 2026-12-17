@@ -1,0 +1,37 @@
+{
+  "build": "link01",
+  "release": "R09",
+  "card_write_completed": "2026-12-17T13:38:29+08:00",
+  "windows_folder": "wifi-r09-5b139fca",
+  "receipt": "install-20261217-053736.log",
+  "receipt_sha256": "fcf208e8bfd47362ffe47fd462b04b8061729b3bdd1645fe05defac2dc47089a",
+  "previous_partition": "r09-before-20261217-053756.ext4",
+  "previous_sha256": "2ca31c0be10044c321bfc0b8278cbc896b2619b7080fa9f76e479e76eab87496",
+  "initial_read": "before-inspect-20261217-133531.ext4",
+  "previous_controller": "hot04",
+  "startup_inode_130": "invalid inode, 0 bytes",
+  "entropy_inode_126": "bad checksum and invalid size",
+  "image_sha256": "5b139fca52117388454215dc61b7b6bd7356cd44b5ecd3a26bff5ce42c4d0e0c",
+  "root_sha256": "23cdf269737a8ec55a3775a94b106846d6a69f69f0c4278156f2cfbf27e48052",
+  "written_offset_mib": 61,
+  "written_mib": 100,
+  "reopened_read_only_verified": true,
+  "unchanged_boot_and_adjacent_tail": true,
+  "pairing_files_unchanged": true,
+  "calibration_unchanged": true,
+  "model": 7,
+  "boot_mode": "manual",
+  "prelim": "35cc113bca1a523a32642679b16f164b8b005bc483d1d5a9ce48f00f6332a937",
+  "service": "8156798a8567ff84c0436e4e47d7b8964dcb243f514ac276c20d9d46081c0afe",
+  "serial_switches": {
+    "AKARS_SERVO_LOG": 1,
+    "AKARS_BUCKET_LOG": 1
+  },
+  "signed_update": true,
+  "allow_downgrade": false,
+  "launcher_output": [
+    "R09_VERIFIED",
+    "R09_EJECTED"
+  ],
+  "hardware_run_performed": false
+}

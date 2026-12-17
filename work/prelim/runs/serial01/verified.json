@@ -1,0 +1,22 @@
+{
+  "build": "serial01",
+  "image_sha256": "64bde811df119d6a43f6fcf18736d07cf4b2492de43aaa19dff57d9e10f5c437",
+  "profile": "c04c3a55d0c64e248425babcc3fd6952208d919473abb0bf15b4bef0b61daec6",
+  "prelim": "f7ed28d4ff303cd7aa3310f1509f08519f9eebffd35481604c0a73ded69062ea",
+  "host_tests": [
+    157,
+    10,
+    4
+  ],
+  "qemu_decision_tests": 11,
+  "windows_folder": "wifi-r08-64bde811",
+  "guest_logs": {
+    "manual": "7110c818c760eee32c0fcb943c512ae059596bce343912d1ee64963d22431c22",
+    "uart": "d0fa90a849df6c67d233df1b5b75c03f1434dff24f428017b32fd5e3cec11ce6",
+    "cold": "734372a6bf70071c218e386717d609b6931271265c859ee1f9c9261d3a4fab74",
+    "again": "88ae56883609d11eff75ac92ab6ee7991b5cf774c5f111b1deabad290a2a4469",
+    "tls": "b6f3db7157ec1b9c23c10d557ac07d5f020e91a446e0f75f3edd683c9cdb52b1"
+  },
+  "installed_on_vehicle": false,
+  "real_world_time_s": null
+}

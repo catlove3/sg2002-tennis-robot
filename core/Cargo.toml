@@ -1,0 +1,18 @@
+[package]
+name = "tennis-route-core"
+version = "0.1.0"
+edition = "2021"
+description = "Offline fixed-course controller and replay tests for the two-bin tennis field"
+publish = false
+
+[lib]
+name = "tennis_route"
+path = "src/lib.rs"
+
+[features]
+sweep = []
+
+[workspace]
+
+[profile.release]
+overflow-checks = true

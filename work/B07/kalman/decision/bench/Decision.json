@@ -1,0 +1,123 @@
+{
+  "based_on": "74089ed68a48e30687dcb68207553176f61630e8087aaa8e0c5d21ea9a7b1a4c",
+  "build": "eea8258824d826e8bd16eca1c1c18ca71460dac541e5f51c25d99a3ee7287a6b",
+  "charts": [
+    {
+      "chart": "11050.csv",
+      "field": 1,
+      "rule": "Either",
+      "sha256": "17d38ccb9e1e78e20322958d839b0f8bee466bf222031c402ffbd4b04c47adf5",
+      "slot": 0
+    },
+    {
+      "chart": "15109.csv",
+      "field": 1,
+      "rule": "Split",
+      "sha256": "4ae2f829d0974216bbe6311c9178c13ad499f07e136e4753a0e9a76676c662d5",
+      "slot": 1
+    },
+    {
+      "chart": "33133.csv",
+      "field": 1,
+      "rule": "Left",
+      "sha256": "5f33cbccc043a6d52c4ba441abf335df03482f90a3710202bb9ecda0acb764a0",
+      "slot": 2
+    },
+    {
+      "chart": "34142.csv",
+      "field": 1,
+      "rule": "Right",
+      "sha256": "a42faba2c757e30c98a81b3f477e94027afaa3f63e884f379833be7a0e3d4990",
+      "slot": 3
+    },
+    {
+      "chart": "29186.csv",
+      "field": 2,
+      "rule": "Either",
+      "sha256": "ca55876bd49a7e3a6782a3171cfbcf6371822ad9c1ddff614703b8a31c10b600",
+      "slot": 4
+    },
+    {
+      "chart": "29239.csv",
+      "field": 2,
+      "rule": "Split",
+      "sha256": "ca55876bd49a7e3a6782a3171cfbcf6371822ad9c1ddff614703b8a31c10b600",
+      "slot": 5
+    },
+    {
+      "chart": "16244.csv",
+      "field": 2,
+      "rule": "Left",
+      "sha256": "c7b79001a0b83370053206d2d7b5fe4fb7d87a5919a2e424d2be765926d10e38",
+      "slot": 6
+    },
+    {
+      "chart": "4251.csv",
+      "field": 2,
+      "rule": "Right",
+      "sha256": "364c5c877cc15aca9184c40bc757729a61869a5eccf49a2cf186996827026155",
+      "slot": 7
+    }
+  ],
+  "choice": "path11_15_33_34_29_29_16_4",
+  "config": {
+    "adapt": 3,
+    "aim": 0.01052,
+    "arc": 7,
+    "arm": 1.0,
+    "away": 0.02909,
+    "ball_wait": 0.0,
+    "bin": 0.01075,
+    "bin_far": 0.0,
+    "brake": 1.0,
+    "capacity": 120.0,
+    "corridor": 0.21619,
+    "cross": 0.02224,
+    "delay": 0.00212,
+    "drive_noise": 1.0,
+    "extra_frame": 0.0,
+    "far": 1.02537,
+    "fine": 0,
+    "fusion": 0.41255,
+    "heading": 0.31229,
+    "horizon": 0.37048,
+    "hp": 0.01281,
+    "inertia": 0.5,
+    "instant": 0,
+    "inward": 0.09,
+    "ki": 0.18,
+    "kp": 0.75,
+    "light_bin": 0.00569,
+    "lp": 0.01303,
+    "map": 0.65,
+    "near": 0.43681,
+    "next_wait": 0.03273,
+    "pickup": 0.00298,
+    "poll_ms": 40,
+    "retries": 4,
+    "retry": 0.06647,
+    "rim_fusion": 0.53783,
+    "rim_offset": 0.0,
+    "rim_wait": 0.01675,
+    "route": 15,
+    "route_0": 11,
+    "route_1": 15,
+    "route_2": 33,
+    "route_3": 34,
+    "route_4": 29,
+    "route_5": 29,
+    "route_6": 16,
+    "route_7": 4,
+    "rpm": 120,
+    "short": 0.0236,
+    "slip": 2.85879,
+    "stage": 0.235,
+    "startup": 0.0,
+    "stock": 1,
+    "transfer": 1,
+    "turn_noise": 1.0,
+    "wait": 0.05146,
+    "wall": 0.22,
+    "wire": 0.0
+  }
+}

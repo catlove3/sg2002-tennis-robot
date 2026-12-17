@@ -1,0 +1,22 @@
+{
+  "build": "recover02",
+  "image_sha256": "8af42a300be2f7b109559157bf0c14401b6e0e6eff6d4f09c6e22a96c21a3347",
+  "profile": "0f903615dc152635680d10162cba4214f18e02dd7f0efccf347ce37ef3178400",
+  "prelim": "694697a30c329d6dfe70252c7341efa12f8e44ebf3bc1464082bb961cac47b5f",
+  "host_tests": [
+    161,
+    10,
+    4
+  ],
+  "qemu_decision_tests": 15,
+  "windows_folder": "wifi-r09-8af42a30",
+  "guest_logs": {
+    "manual": "33132c99f69bf322506048589fc185c40d2c511d2ccc7f8f32b78fabade2bef8",
+    "uart": "668b4ee912070703a17bb8069980c3b8201e6336a50fd94cd1645ef9be89a366",
+    "cold": "4be01c545f3c34b74d38b0a3b34fddff1c33ad2af9f6b64ac450c7688f788a20",
+    "again": "7f54ea80eca30b114a3a9f44687068039e8125657b6b526cdd359323ea3acfa6",
+    "tls": "2ea99b0198ff83a6f4d2290b70887a6c17e7f5a4141ecd1d0d54e12b8a4a599f"
+  },
+  "installed_on_vehicle": false,
+  "real_world_time_s": null
+}

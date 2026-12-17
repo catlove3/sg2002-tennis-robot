@@ -1,0 +1,34 @@
+# R09. 7/4/2 = B08 raw, 0 = original v4. Speeds are akars inputs, not rpm.
+model = 7
+score_milli = 500
+far = 48
+mid = 32
+near = 32
+aim_px = 0
+center_px = 40
+grab_milli = 285
+# Back up while the observed ball is above this area or clipped by the camera.
+max_milli = 460
+lead_ms = 45
+# Preserve the individually calibrated turn speed and count in pilot.toml.
+turn_ms = 250
+gap_ms = 100
+# Times are per commanded servo move. Pad is added after each move.
+down_ms = 1000
+close_ms = 1000
+lift_ms = 1000
+open_ms = 1000
+pad_ms = 200
+# Wheel-axis origin at power-on. +x camera forward, +y left. Measure on site.
+bin_left_mm = 240
+bin_forward_mm = 0
+wheel_mm = 62
+track_mm = 175
+yaw_percent = 100
+return_turn = 40
+search = 35
+carry = 42
+creep = 32
+bin_aim_px = 0
+bin_brake_milli = 500
+deposit_milli = 900
