@@ -15,6 +15,17 @@ pub(super) enum GraspView {
     Measured(GraspFix),
 }
 
+// Same delivery tolerance as Tracker::at_exposure. Only a non-overlapping
+// read belongs to the available wheel history. Put a short scheduling gap
+// before exposure, exactly as Readout::exposure does for a delayed frame.
+fn serial_lead(before: f64, after: f64, wait: f64) -> Result<f64, Fault> {
+    let gap = wait - (before + after);
+    if !(-1e-9..=0.002).contains(&gap) {
+        return Err(Fault::BadFrame);
+    }
+    Ok(before + gap.max(0.))
+}
+
 impl<B: Backend> Driver<'_, B> {
     pub(super) fn grasp_observation(
         &mut self,
@@ -22,11 +33,8 @@ impl<B: Backend> Driver<'_, B> {
         obs: Readout,
         stationary: bool,
     ) -> Result<GraspView, Fault> {
-        let frame = obs.evidence.frame;
-        // A pipelined exposure would precede the wheel history retained here.
-        if (obs.wait - frame.before - frame.after).abs() > 1e-6 {
-            return Err(Fault::BadFrame);
-        }
+        let mut frame = obs.evidence.frame;
+        frame.before = serial_lead(frame.before, frame.after, obs.wait)?;
         let start = self.odometry.as_ref().ok_or(Fault::BadFrame)?.boundary();
         let tail = self.to_exposure(frame)?.ok_or(Fault::BadFrame)?;
         let still = stationary
@@ -127,6 +135,15 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_gap_uses_the_delivery_clock_without_accepting_a_queued_frame() {
+        assert_eq!(serial_lead(0.010, 0.050, 0.010 + 0.050), Ok(0.010));
+        assert!((serial_lead(0.010, 0.050, 0.0615).unwrap() - 0.0115).abs() < 1e-9);
+        for wait in [0.0599, 0.0621, f64::NAN] {
+            assert_eq!(serial_lead(0.010, 0.050, wait), Err(Fault::BadFrame));
+        }
+    }
 
     #[test]
     fn a_prediction_cannot_confirm_or_correct_without_agreement() {
