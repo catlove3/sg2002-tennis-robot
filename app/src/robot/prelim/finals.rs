@@ -99,6 +99,7 @@ impl Profile {
         let opt = Options {
             camera: sensor.lens,
             mount: lens.mount,
+            max_frames: Options::TRACKED_FRAMES,
             ..Options::example()
         };
         opt.rim_at_goal()?;

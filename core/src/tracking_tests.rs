@@ -17,6 +17,7 @@ struct Replay {
     now: u64,
     ticks: i32,
     step: i32,
+    stop_after: Option<usize>,
     predictive: bool,
     commands: Vec<Command>,
     rolling_views: usize,
@@ -29,6 +30,7 @@ impl Replay {
             now: 100_000,
             ticks: 0,
             step: 0,
+            stop_after: None,
             predictive: true,
             commands: vec![],
             rolling_views: 0,
@@ -76,6 +78,10 @@ impl Backend for Replay {
         Err(Fault::Actuator)
     }
     fn capture(&mut self, kind: Kind, _: u32) -> Result<Frame, Fault> {
+        if self.stop_after == Some(0) {
+            self.step = 0;
+        }
+        self.stop_after = self.stop_after.map(|n| n.saturating_sub(1));
         self.now += 47_000;
         self.ticks += self.step;
         Ok(Frame {
@@ -340,6 +346,47 @@ fn centred_jitter_passes_with_fresh_evidence_without_a_pulse() {
     assert_eq!(confirm(&mut after), Ok(0.60));
     assert!(after.commands.is_empty());
     assert!(after.now >= 700_000);
+}
+
+#[test]
+fn braking_does_not_spend_the_stationary_ball_views() {
+    let cal = fixture();
+    let opt = Options {
+        max_frames: Options::TRACKED_FRAMES,
+        ..Options::example()
+    };
+    for (step, stop, seen, expected, passed) in [
+        (35, Some(12), true, 22, true),
+        (35, None, true, 32, false),
+        (0, None, false, 18, false),
+        (35, Some(12), false, 31, false),
+    ] {
+        let z = if seen {
+            ball(GRIP, 0.)
+        } else {
+            Detections::default()
+        };
+        let mut r = Replay::new(vec![z; 32]);
+        // Use the board's pre-feed position for missing images. At GRIP
+        // itself the independent cropped-ball recovery requests a retreat.
+        let ahead = if seen { 0. } else { 0.055 };
+        let (mut d, leg) = at_range(
+            &mut r,
+            &cal,
+            GRIP + ahead + if stop.is_some() { 0.0168 } else { 0. },
+        );
+        d.preview_m = ahead;
+        d.plant.step = step;
+        d.plant.stop_after = stop;
+        let result = d.confirm(leg, opt, leg.target);
+        if passed {
+            assert_eq!(result, Ok(0.60));
+        } else {
+            assert_eq!(result, Err(Fault::NoJawEvidence));
+        }
+        assert_eq!(d.report.terminal_images, expected);
+        assert!(d.plant.commands.is_empty());
+    }
 }
 
 #[test]

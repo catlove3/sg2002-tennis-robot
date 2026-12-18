@@ -18,6 +18,7 @@ use crate::{
 pub use adaptive::{Adaptive, ArmTimes};
 pub use alignment::Alignment;
 pub(super) use alignment::BinSearch;
+use grasp::GraspView;
 
 pub(super) const PREVIEW: f64 = 0.065;
 
@@ -146,10 +147,13 @@ pub struct Options {
     pub range_tolerance: f64,
     pub bearing_tolerance: f64,
     pub max_spread: f64,
+    /// Absolute cap, including frames taken while the wheels are still settling.
     pub max_frames: u8,
     pub trim_limit: u8,
 }
 impl Options {
+    pub const STATIONARY_FRAMES: u8 = 18;
+    pub const TRACKED_FRAMES: u8 = Self::STATIONARY_FRAMES + 14;
     pub fn example() -> Self {
         Self {
             camera: Camera::example(),
@@ -158,7 +162,7 @@ impl Options {
             range_tolerance: 0.024,
             bearing_tolerance: 0.095,
             max_spread: 0.020,
-            max_frames: 18,
+            max_frames: Self::STATIONARY_FRAMES,
             trim_limit: 1,
         }
     }
@@ -546,7 +550,17 @@ impl<B: Backend> Driver<'_, B> {
             && leg.kind == Kind::Ball
             && ahead == 0.;
         let mut stationary_lock = None::<(f64, f64, f64, u8)>;
+        let tracked_view = self.plant.predictive_vision();
+        let filtered = leg.kind == Kind::Ball && tracked_view;
+        let mut limit = if tracked_view {
+            opt.max_frames.min(Options::STATIONARY_FRAMES)
+        } else {
+            opt.max_frames
+        };
         for j in 0..opt.max_frames {
+            if j >= limit || (filtered && total >= 4.0) {
+                break;
+            }
             let key = 60000 + leg.stage() as u32 * 50 + u32::from(j);
             let stationary = self.model.measured_max()? <= 0.007;
             let camera_pose = self.state.pose();
@@ -560,9 +574,17 @@ impl<B: Backend> Driver<'_, B> {
             gate.advance(exposure)?;
             elapsed += obs.wait;
             total += obs.wait;
-            let filtered = leg.kind == Kind::Ball && self.plant.predictive_vision();
             let jaw = if filtered {
-                self.grasp_observation(leg, obs, stationary)?
+                match self.grasp_observation(leg, obs, stationary)? {
+                    // Keep the time and wheel updates. Only measured motion
+                    // earns a replacement image, never a miss or a disputed fix.
+                    GraspView::Settling => {
+                        limit = (limit + 1).min(opt.max_frames);
+                        None
+                    }
+                    GraspView::Unresolved => None,
+                    GraspView::Measured(fix) => Some(fix),
+                }
             } else {
                 let delta = self.model.hold(obs.wait);
                 self.integrate(delta)?;

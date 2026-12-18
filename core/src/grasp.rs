@@ -9,13 +9,19 @@ pub(super) struct GraspFix {
     sigma_m: f64,
 }
 
+pub(super) enum GraspView {
+    Settling,
+    Unresolved,
+    Measured(GraspFix),
+}
+
 impl<B: Backend> Driver<'_, B> {
     pub(super) fn grasp_observation(
         &mut self,
         leg: Leg,
         obs: Readout,
         stationary: bool,
-    ) -> Result<Option<GraspFix>, Fault> {
+    ) -> Result<GraspView, Fault> {
         let frame = obs.evidence.frame;
         // A pipelined exposure would precede the wheel history retained here.
         if (obs.wait - frame.before - frame.after).abs() > 1e-6 {
@@ -39,15 +45,18 @@ impl<B: Backend> Driver<'_, B> {
         tail.apply(&mut self.state)?;
         let end = self.odometry.as_ref().ok_or(Fault::BadFrame)?.boundary();
         self.state.world.advance_balls(end)?;
+        if !still {
+            return Ok(GraspView::Settling);
+        }
         let Some(raw) = raw.filter(|_| matched) else {
-            return Ok(None);
+            return Ok(GraspView::Unresolved);
         };
         let target = self
             .state
             .world
             .target(Landmark::Ball(leg.id))
             .ok_or(Fault::InvalidState)?;
-        Ok(Some(GraspFix {
+        Ok(GraspView::Measured(GraspFix {
             raw,
             at_stop: self
                 .model
