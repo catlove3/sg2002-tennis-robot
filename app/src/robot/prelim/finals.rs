@@ -78,9 +78,12 @@ impl Profile {
             extrapolate: false,
             update_speeds: true,
         };
-        // Use the replay prior at the card's actual output cap. Encoder feedback
-        // determines distance. The response and optical priors still need a board fit.
-        let top = scale * RPM / 60. * f64::from(limit(t, cfg)) / 100.;
+        // ESP32 setMotorSpeed maps a signed percentage to a 150 rpm reference.
+        // RPM is the assumed motor capacity, not the protocol's full scale.
+        // This changes the planner's speed estimate, never the wire limit.
+        const COMMAND_RPM: f64 = 150.;
+        let target_rpm = COMMAND_RPM * f64::from(limit(t, cfg)) / 100.;
+        let top = scale * target_rpm.min(RPM) / 60.;
         let times = [0., 0.05, 0.10, 0.125, 0.18, 0.28, 0.7, 1.6, 2.8];
         let values = times.map(|s: f64| {
             let d = (s - 0.100).max(0.);
@@ -1294,13 +1297,31 @@ mod tests {
     }
 
     #[test]
+    fn card_speed_matches_the_command_sent_to_the_esp32() {
+        let (t, c) = config();
+        let m = c.motor;
+        let wire = |v| wheel_pwm(request(v, t, c).unwrap(), m.min_speed, m.speed_scale);
+        for level in 13..=65 {
+            let expected = ((level * 43 + 32) / 65).max(11);
+            assert_eq!((wire(level), wire(-level)), (expected, -expected));
+        }
+        // Trial 20 reported 63..71 rpm during steady Drive(84,84).
+        let p = Profile::new(t, c, 360).unwrap();
+        assert!((p.cal.top() - std::f64::consts::PI * 0.062 * 64.5 / 60.).abs() < 1e-9);
+    }
+
+    #[test]
     fn guarded_backend_aborts_and_brakes_on_failed_first_command() {
         struct Probe {
             e: EncoderConfig,
+            predictive: bool,
             tried: bool,
             stopped: bool,
         }
         impl Backend for Probe {
+            fn predictive_vision(&self) -> bool {
+                self.predictive
+            }
             fn encoder_config(&self) -> Option<EncoderConfig> {
                 Some(self.e)
             }
@@ -1328,14 +1349,17 @@ mod tests {
                 Ok(())
             }
             fn command(&mut self, cmd: Command) -> Result<()> {
-                assert!(matches!(
-                    cmd,
-                    Command::Pulse {
-                        pivot: false,
-                        key: 6100,
-                        ..
+                let Command::Pulse { pivot, key, .. } = cmd else {
+                    panic!("unexpected first command: {cmd:?}")
+                };
+                assert_eq!(
+                    (pivot, key),
+                    if self.predictive {
+                        (true, 0)
+                    } else {
+                        (false, 6100)
                     }
-                ));
+                );
                 self.tried = true;
                 Err(Fault::Actuator)
             }
@@ -1353,16 +1377,19 @@ mod tests {
         let (t, c) = config();
         for h in [360, 480] {
             let p = Profile::new(t, c, h).unwrap();
-            let mut probe = Probe {
-                e: p.counts,
-                tried: false,
-                stopped: false,
-            };
-            assert_eq!(
-                execute(&mut probe, &course().unwrap(), &p),
-                Err(Fault::Actuator)
-            );
-            assert!(probe.tried && probe.stopped);
+            for predictive in [false, true] {
+                let mut probe = Probe {
+                    e: p.counts,
+                    predictive,
+                    tried: false,
+                    stopped: false,
+                };
+                assert_eq!(
+                    execute(&mut probe, &course().unwrap(), &p),
+                    Err(Fault::Actuator)
+                );
+                assert!(probe.tried && probe.stopped);
+            }
         }
     }
 
