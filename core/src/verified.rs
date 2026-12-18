@@ -1,9 +1,11 @@
-//! Stationary preconditions for arm requests. These checks use only current
-//! images. They do not substitute for an arm receipt or prove a deposit.
+//! Stationary preconditions for arm requests. Predictions cannot replace a
+//! fresh image, an arm receipt or proof of a deposit.
 #[path = "adaptive.rs"]
 mod adaptive;
 #[path = "alignment.rs"]
 mod alignment;
+#[path = "grasp.rs"]
+mod grasp;
 use super::{Backend, Driver, Report, Settings};
 use crate::{
     calibration::Calibration,
@@ -284,7 +286,7 @@ impl Window {
         }
         Decision::Wait
     }
-    fn jaw(&mut self, ev: Evidence, exposure: f64, opt: Options, ahead: f64) -> Decision {
+    fn candidate(ev: Evidence) -> Option<Polar> {
         let mut candidates = ev
             .frame
             .detections
@@ -292,20 +294,23 @@ impl Window {
             .iter()
             .copied()
             .filter(|p| p.range <= 0.320 && p.bearing.abs() <= 0.31);
-        let Some(z) = candidates.next() else {
-            *self = Self {
-                last: self.last,
-                ..Self::default()
-            };
-            return Decision::Wait;
+        let z = candidates.next()?;
+        candidates.next().is_none().then_some(z)
+    }
+    fn reset_hits(&mut self) -> Decision {
+        *self = Self {
+            last: self.last,
+            ..Self::default()
         };
-        if candidates.next().is_some() {
-            *self = Self {
-                last: self.last,
-                ..Self::default()
-            };
-            return Decision::Wait;
-        }
+        Decision::Wait
+    }
+    fn jaw(&mut self, ev: Evidence, exposure: f64, opt: Options, ahead: f64) -> Decision {
+        let Some(z) = Self::candidate(ev) else {
+            return self.reset_hits();
+        };
+        self.jaw_point(z, exposure, opt, ahead)
+    }
+    fn jaw_point(&mut self, z: Polar, exposure: f64, opt: Options, ahead: f64) -> Decision {
         if (z.range - crate::GRIP - ahead).abs() > opt.range_tolerance
             || z.bearing.abs() > opt.bearing_tolerance
         {
@@ -538,8 +543,14 @@ impl<B: Backend> Driver<'_, B> {
             gate.advance(exposure)?;
             elapsed += obs.wait;
             total += obs.wait;
-            let delta = self.model.hold(obs.wait);
-            self.integrate(delta)?;
+            let filtered = leg.kind == Kind::Ball && self.plant.predictive_vision();
+            let jaw = if filtered {
+                self.grasp_observation(leg, obs, stationary)?
+            } else {
+                let delta = self.model.hold(obs.wait);
+                self.integrate(delta)?;
+                None
+            };
             // Optional overlap of servo travel with the tail of a commanded
             // stop. The image precedes the encoder integration by obs.wait.
             // Only a confirmed previous approach authorises this shortcut.
@@ -610,6 +621,7 @@ impl<B: Backend> Driver<'_, B> {
                 }
             }
             let action = match leg.kind {
+                Kind::Ball if filtered => gate.filtered_jaw(jaw, exposure, opt, ahead),
                 Kind::Ball => gate.jaw(ev, exposure, opt, ahead),
                 Kind::Bin => gate.bin(ev, elapsed, opt)?,
             };
@@ -779,14 +791,15 @@ impl<B: Backend> Driver<'_, B> {
                     prior = None;
                 }
             }
-            let correction = if self.tracked && tries == 0 {
-                gate.heading_check(
-                    leg.kind,
-                    action,
-                    self.state.pose().predict(anchor),
-                    elapsed,
-                    ahead,
-                )
+            // A stale approach bearing must not override conflicting fresh boxes.
+            let reference = if filtered {
+                self.state.aim(leg)
+            } else {
+                anchor
+            };
+            let predicted = self.state.pose().predict(reference);
+            let correction = if self.tracked && tries == 0 && !filtered {
+                gate.heading_check(leg.kind, action, predicted, elapsed, ahead)
             } else {
                 None
             };
@@ -798,7 +811,7 @@ impl<B: Backend> Driver<'_, B> {
                         && tries < opt.trim_limit
                         && opt.max_frames - j > 4
                         && total < 4.0
-                        && loss.retry(elapsed, self.state.pose().predict(anchor))
+                        && loss.retry(elapsed, predicted)
                     {
                         // A retreat uses up a correction and switches to the
                         // preview path. Discard every pre-retreat observation.

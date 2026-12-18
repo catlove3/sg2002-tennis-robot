@@ -1,0 +1,234 @@
+//! Replay the physical controller with timestamped captures and signed counts.
+use super::*;
+use crate::{
+    calibration::fixture,
+    counted::{Clearance, Settling},
+    course::Rule,
+    encoder::Snapshot,
+    geom::Polar,
+    lens::Lens,
+    vision::Detections,
+    GRIP,
+};
+use verified::{Adaptive, ArmTimes, Departure, Evidence, Options};
+
+struct Replay {
+    frames: std::vec::IntoIter<Detections>,
+    now: u64,
+    ticks: i32,
+    step: i32,
+    predictive: bool,
+    commands: Vec<Command>,
+}
+impl Replay {
+    fn new(frames: Vec<Detections>) -> Self {
+        Self {
+            frames: frames.into_iter(),
+            now: 100_000,
+            ticks: 0,
+            step: 0,
+            predictive: true,
+            commands: vec![],
+        }
+    }
+}
+impl Backend for Replay {
+    fn predictive_vision(&self) -> bool {
+        self.predictive
+    }
+    fn encoders(&mut self) -> Result<Reading, Fault> {
+        let snapshot = |at_us, count: i32| Snapshot {
+            at_us,
+            raw: [-count, count],
+        };
+        Ok(Reading {
+            previous: snapshot(self.now - 10_000, self.ticks - self.step / 5),
+            latest: snapshot(self.now, self.ticks),
+            now_us: self.now,
+        })
+    }
+    fn wheel_history(&self) -> Result<&[Snapshot], Fault> {
+        Ok(&[])
+    }
+    fn begin(&mut self, _: u8, _: bool) -> Result<(), Fault> {
+        Ok(())
+    }
+    fn command(&mut self, c: Command) -> Result<(), Fault> {
+        self.commands.push(c);
+        // Stop the experiment at the first requested correction.
+        Err(Fault::Actuator)
+    }
+    fn capture(&mut self, kind: Kind, _: u32) -> Result<Frame, Fault> {
+        self.now += 47_000;
+        self.ticks += self.step;
+        Ok(Frame {
+            kind,
+            serial: self.now - 37_000,
+            before: 0.010,
+            after: 0.037,
+            detections: self.frames.next().ok_or(Fault::BadFrame)?,
+        })
+    }
+    fn inspect(&mut self, kind: Kind, key: u32) -> Result<Evidence, Fault> {
+        Ok(Evidence {
+            frame: self.capture(kind, key)?,
+            rim: None,
+        })
+    }
+    fn action(&mut self, _: Kind, _: f64) -> Result<Receipt, Fault> {
+        panic!("no real arm")
+    }
+    fn stop(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+}
+
+fn at_range<'a>(
+    plant: &'a mut Replay,
+    cal: &'a Calibration,
+    range: f64,
+) -> (Driver<'a, Replay>, Leg) {
+    let mut c = Course::example(1, Rule::Split).unwrap();
+    let leg = c.legs()[0];
+    c.start = leg.nominal.arc(GRIP - range, 0.);
+    let settings = Settings::example(Response::example(0.084, 0.10));
+    let counts = EncoderConfig {
+        scale: [-0.00004, 0.00004],
+        extrapolate: false,
+        update_speeds: true,
+    };
+    let tracker = Tracker::new(counts, plant.encoders().unwrap()).unwrap();
+    let motion = Counted {
+        advance_m: 0.055,
+        settling: Settling::Images,
+        clearance: Clearance::Direct,
+    };
+    let d = Driver {
+        plant,
+        cal,
+        settings,
+        model: Rolling::new(settings.response, cal)
+            .unwrap()
+            .with_counts(true),
+        state: Estimate::start(&c, Some(Lens::default())).unwrap(),
+        last_frame: None,
+        report: Report::default(),
+        proof: Some(Options::example()),
+        preview_m: 0.,
+        counted: Some(motion),
+        tracked: true,
+        adaptive: Some(Adaptive {
+            motion,
+            arm: ArmTimes::RACE,
+            feed_limit_m_s: Some(0.005),
+        }),
+        guarded: true,
+        last_travel: [0.; 2],
+        bin_stands: (0.98, 0.65),
+        ball_view: 0.87,
+        odometry: Some(tracker),
+        departure: Departure::Retreat80,
+        reliable_views: 2,
+        exposed_yaw: c.start.yaw,
+        en_route: Default::default(),
+        held_at: None,
+        lift_left: 0.,
+        learned: Default::default(),
+    };
+    (d, leg)
+}
+fn ball(range: f64, bearing: f64) -> Detections {
+    Detections::from_slice(&[Polar { range, bearing }], 0).unwrap()
+}
+fn confirm(plant: &mut Replay) -> Result<f64, Fault> {
+    let cal = fixture();
+    let (mut d, leg) = at_range(plant, &cal, GRIP);
+    d.confirm(leg, Options::example(), leg.target)
+}
+
+#[test]
+fn single_ball_twenty_zero_rpm_boxes_pull_the_prior_closer() {
+    // Logged 640x360 observations 9454172..9641528 us, both RPMs zero.
+    // Simulated 47 ms readout and initial range. No physical distance label.
+    use crate::sphere::{Bounds, Policy};
+    let sensor = Lens::default().sensor;
+    let boxes = [
+        (318.8, 213.1, 295.0, 293.8, 0.799),
+        (312.5, 211.9, 292.5, 296.2, 0.820),
+        (312.5, 211.9, 292.5, 296.2, 0.820),
+        (312.5, 211.9, 292.5, 296.2, 0.820),
+        (312.5, 211.9, 292.5, 296.2, 0.799),
+    ];
+    let mut r = Replay::new(
+        boxes
+            .map(|(x, y, w, h, s)| {
+                let mut b = Bounds::from_center(x, y, w, h);
+                b.bottom = b.bottom.min(360.);
+                sensor.scored_balls(&[b], Policy::Cap, &[s]).unwrap()
+            })
+            .to_vec(),
+    );
+    let cal = fixture();
+    let (mut d, leg) = at_range(&mut r, &cal, GRIP);
+    let opts = Options {
+        max_frames: 5,
+        ..Options::example()
+    };
+    assert_eq!(d.confirm(leg, opts, leg.target), Err(Fault::NoJawEvidence));
+    let t = d
+        .state
+        .world
+        .target(crate::world::Landmark::Ball(leg.id))
+        .unwrap();
+    assert_eq!(t.last_seen_us, Some(298_000));
+    assert!((0.170..0.185).contains(&t.relative.range));
+    assert!(d.plant.commands.is_empty());
+}
+
+#[test]
+fn centred_jitter_passes_with_fresh_evidence_without_a_pulse() {
+    // Synthetic jitter at the single-ball cadence. Raw spread exceeds 20 mm.
+    let frames: Vec<_> = [-0.012, 0.012]
+        .into_iter()
+        .cycle()
+        .take(18)
+        .map(|x| ball(GRIP + x, 0.))
+        .collect();
+    let mut before = Replay::new(frames.clone());
+    before.predictive = false;
+    assert_eq!(confirm(&mut before), Err(Fault::NoJawEvidence));
+    let mut after = Replay::new(frames);
+    assert_eq!(confirm(&mut after), Ok(0.60));
+    assert!(after.commands.is_empty());
+    assert!(after.now >= 700_000);
+}
+
+#[test]
+fn sustained_real_offset_still_requests_the_correct_direction() {
+    for distance in [0.176, 0.244] {
+        let mut r = Replay::new(vec![ball(distance, 0.); 18]);
+        assert_eq!(confirm(&mut r), Err(Fault::Actuator));
+        let [Command::Pulse {
+            cmd, pivot: false, ..
+        }] = r.commands.as_slice()
+        else {
+            panic!("unexpected trim {:?}", r.commands)
+        };
+        assert!(cmd.settled_metres * (distance - GRIP) > 0.);
+    }
+}
+
+#[test]
+fn ambiguous_moving_or_unmatched_boxes_cannot_grant_a_pick() {
+    let p = Polar {
+        range: GRIP,
+        bearing: 0.,
+    };
+    let both = Detections::from_slice(&[p, p], 0).unwrap();
+    for (z, step) in [(both, 0), (ball(GRIP, 0.), 35), (ball(GRIP, 0.28), 0)] {
+        let mut r = Replay::new(vec![z; 18]);
+        r.step = step;
+        assert_eq!(confirm(&mut r), Err(Fault::NoJawEvidence));
+        assert!(r.commands.is_empty());
+    }
+}

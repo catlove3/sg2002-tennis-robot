@@ -15,6 +15,9 @@ use crate::{
     Fault,
 };
 
+#[cfg(test)]
+#[path = "tracking_tests.rs"]
+mod tracking_tests;
 #[path = "verified.rs"]
 pub mod verified;
 
@@ -1423,6 +1426,9 @@ fn execute<B: Backend>(
             _ => None,
         };
         let tracked = matches!(approach, Approach::Tracked(_)) || adaptive.is_some();
+        if plant.predictive_vision() && (!tracked || plant.sprint()) {
+            return Err(Fault::Calibration);
+        }
         let counted = match approach {
             Approach::Counted(mode) | Approach::Tracked(mode) => Some(mode),
             _ => adaptive.map(|profile| profile.motion),
