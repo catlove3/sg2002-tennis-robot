@@ -2,24 +2,24 @@
   "qemu_only": true,
   "manual": {
     "stages_us": {
-      "entry": 53591,
-      "probe": 328483,
-      "drivers": 393072,
-      "fs": 486457,
-      "net": 497318,
-      "init": 623046,
-      "prompt": 1467769,
-      "hook": 1417071,
+      "entry": 30439,
+      "probe": 161062,
+      "drivers": 214441,
+      "fs": 277328,
+      "net": 282017,
+      "init": 345878,
+      "prompt": 778838,
+      "hook": 753563,
       "wifi": 0
     },
-    "internal_us": 1414178,
-    "console_us": 1404298,
-    "log": "3cf7fcec313f8a94f3d6d518c859584e721cee14740d283b5313a21419014d9b"
+    "internal_us": 748399,
+    "console_us": 748038,
+    "log": "f73e8dc97a006e7e718ef982e8a46435499e9e9c6041c5b8342fa3d71dc3a3a5"
   },
   "auto": {
     "qemu_only": true,
-    "source_root": "bf95d4ff6af634bab67291d7119f04c06ac1f4d338443c6af881933686007354",
-    "app_sha256": "f9ba25f2cfbb52f869f09794eca57c57b2058bd931f04ec6cd77e8b08656b05b",
+    "source_root": "d45e6132504e6edd396131ba0b977039e3408edf50cc2deeabe37f35c4877647",
+    "app_sha256": "9da600bbaac08fa5af46ac761b44f6eaa5b36ff20b71abe15b592c5523a1cb6a",
     "virtual_kernel_sha256": "dcc6241c57bc13420e70366020048d7aeb045f4fe101dd12ce5b0ec6db65c546",
     "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
     "virtual_trials_added": 1,
@@ -33,16 +33,16 @@
     ],
     "stopped_at": "missing /dev/cvi-tpu0",
     "physical_first_motion_us": null,
-    "console_sha256": "416852cd9bd995025113d53055a9711fe03480f05493ee5dadbbb2c6344ae250"
+    "console_sha256": "9dd755384986c0766e837cf5e9fe8171272c2315bb30eb4f1f9c53f4dbe379db"
   },
   "physical_deployment": false,
-  "source_commit": "f7fe9423ccd38d0495b6adf03a846504a29c0768",
+  "source_commit": "b9cb20bd978120471c9ad614cc9ef6fb821c351d",
   "host_tests": {
-    "core": 128,
+    "core": 131,
     "application": 180,
     "uart": 10
   },
-  "c906_core_tests": 128,
+  "c906_core_tests": 131,
   "c906_tests": [
     "board_caps_and_signs",
     "capture_faults_still_stop_moving_or_expired_views",
@@ -57,5 +57,7 @@
     "ten_receipts_need_real_joints",
     "watch_forward_wheels"
   ],
-  "baseline": "9fe5b3e8740ded395f3ccf3ec18fb3aa1553cbbc"
+  "baseline": "9fe5b3e8740ded395f3ccf3ec18fb3aa1553cbbc",
+  "build_job": 43881,
+  "simulation_job": 43880
 }
