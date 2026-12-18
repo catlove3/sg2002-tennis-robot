@@ -39,17 +39,23 @@ fn read_pair(r: Reading) -> Option<[f64; 2]> {
     // Only accept comparable, timely samples. A rejected pair supplies no vote.
     let span = r.latest.at_us.checked_sub(r.previous.at_us)?;
     let lag = r.now_us.checked_sub(r.latest.at_us)?;
-    if span != 10_000 || lag > 22_000 { return None; }
-    Some(std::array::from_fn(|i| f64::from(r.latest.raw[i]) - f64::from(r.previous.raw[i])))
+    if !(6_000..=20_000).contains(&span) || lag > 22_000 { return None; }
+    // The serial adapter measures actual acquisition times. Compare speeds
+    // in ticks per 10 ms even when the two replies span different intervals.
+    Some(std::array::from_fn(|i| {
+        let ticks = r.latest.raw[i].wrapping_sub(r.previous.raw[i]);
+        f64::from(ticks) * 10_000. / span as f64
+    }))
 }
 
 fn vote(pre: Reading, post: Reading) -> Option<i32> {
     let a = read_pair(pre)?;
     let b = read_pair(post)?;
     let gap = post.previous.at_us.checked_sub(pre.now_us)?;
-    // Speed samples are averages over 10 ms. Post must be wholly after braking.
+    // Use the midpoint of the wholly post-brake speed interval.
     if !(38_000..=215_000).contains(&gap) { return None; }
-    let dt = (gap as f64 + 5_000.) * 1e-6;
+    let span = post.latest.at_us - post.previous.at_us;
+    let dt = (gap as f64 + 0.5 * span as f64) * 1e-6;
     // In a pivot, the two unnormalised counter increments have the same sign.
     if a[0] * a[1] <= 0. { return None; }
     let mut gain = [0.; 2];
@@ -157,6 +163,18 @@ mod tests {
         assert_eq!(vote(sample(100_000, 4), b), None);
     }
     #[test]
+    fn serial_intervals_vote_by_speed_and_reject_stale_or_too_short_pairs() {
+        let mut a = sample(100_000, 72);
+        a.previous.at_us = a.latest.at_us - 20_000;
+        let mut b = sample(200_000, 10);
+        b.previous.at_us = b.latest.at_us - 6_000;
+        assert_eq!(vote(a, b), Some(1));
+        b.previous.at_us += 1;
+        assert_eq!(vote(a, b), None);
+        a.previous.at_us -= 1;
+        assert_eq!(vote(a, sample(200_000, 17)), None);
+    }
+    #[test]
     fn choice_needs_own_brake_and_never_carries_over() {
         reset(4);
         let a = sample(100_000, 36);
@@ -210,7 +228,8 @@ fn fraction(pre: Reading, post: Reading) -> Option<f64> {
         return None;
     }
     let ratio = (0.5*(ratios[0]+ratios[1])).clamp(0.0001,0.999);
-    let dt = (gap as f64+5_000.)*1e-6;
+    let span = post.latest.at_us - post.previous.at_us;
+    let dt = (gap as f64 + 0.5 * span as f64) * 1e-6;
     let time = -dt / ratio.ln();
     Some(((time-0.030)/0.085).clamp(0.,1.))
 }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tennis_route::{
     arm::{Feedback, Monitor},
     calibration::{pwm, Calibration, Curve},
+    coast,
     control::{
         verified::{self, Approach, Departure, Evidence, Options, Rim},
         Backend, Command, Receipt, Settings, GAP_METRES, GAP_US,
@@ -289,13 +290,13 @@ impl Board<'_> {
     fn regulate(&mut self, segment: Segment, seconds: f64, mut levels: [i16; 2]) -> Result<()> {
         let start = self.car.start;
         let first = reading(&mut self.car.m, start, self.last.map(|r| r.latest))?;
-        let mut reg = Regulator::new(
-            self.p.counts,
-            first,
-            segment,
-            seconds,
-            self.p.settings.response.brake,
-        )?;
+        // Use the same decay estimate as the route planner. The brief
+        // approach stop and repeated pivot brakes have a different response
+        // from the single brake following a metered straight.
+        let pivot = matches!(segment, Segment::Pulse { pivot: true, .. });
+        let refreshed = (pivot && self.hold_pivot) || matches!(segment, Segment::Approach { .. });
+        let brake = coast::braking(self.p.settings.response.brake, refreshed, false, 0., 0.);
+        let mut reg = Regulator::new(self.p.counts, first, segment, seconds, brake)?;
         if matches!(segment, Segment::Approach { .. }) {
             if let Some((r, b, w)) = self.target.take() {
                 reg.track_target(r, b, w)?
@@ -330,7 +331,11 @@ impl Board<'_> {
                 Directive::ChangeSpeed => return Ok(()),
                 Directive::Brake => {
                     self.brake_latched = matches!(segment, Segment::Approach { .. });
-                    return self.brake();
+                    self.brake()?;
+                    if pivot && self.hold_pivot {
+                        coast::stop_pivot(r);
+                    }
+                    return Ok(());
                 }
                 Directive::Continue => {}
                 Directive::Slow(v) => {
@@ -799,6 +804,12 @@ impl Backend for Board<'_> {
             self.history.clear();
             reading(&mut self.car.m, self.car.start, self.last.map(|r| r.latest))?
         };
+        let before = coast::diagnostic()[0];
+        coast::observe(r);
+        let [class, elapsed, attempts] = coast::diagnostic();
+        if class != before {
+            println!("TEN_BRAKE class={class} elapsed_ms={elapsed} attempts={attempts}");
+        }
         self.last = Some(r);
         Ok(r)
     }
