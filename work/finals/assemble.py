@@ -20,6 +20,31 @@ def checked(source, digest):
     return source
 
 
+def configure_entry(entry: Path):
+    replace(entry, "mod plan;", "mod plan;\nmod finals;\nmod boot_time;")
+    # The paired P diagnostic is available even after a boot with no serial lead.
+    # Keep the ten-ball and preflight paths free of measurement work.
+    replace(entry, '        "--probe" => {', '        "--probe" => {\n            boot_time::report();')
+    replace(
+        entry,
+        "            fs::metadata(t.file())?;",
+        "            fs::metadata(t.file())?;\n            finals::preflight(t, cfg)?;",
+    )
+    replace(entry, 'turn={:?} count={}",', 'turn={:?} count={} ten field={} rule={:?}",')
+    replace(
+        entry,
+        "                cfg.grab.grab_turn_count\n",
+        "                cfg.grab.grab_turn_count, finals::FIELD, finals::RULE\n",
+    )
+    replace(
+        entry,
+        '        "--once-approach" | "--once-race" => {',
+        '        "--once-race" => finals::race(t, cfg, start),\n        "--once-approach" => {',
+    )
+    replace(entry, 'let race = flag == "--once-race";', "let race = false;")
+    replace(entry, "&& !stop_requested() =>", "&& !stop_requested() && us(start) < 10_000_000 =>")
+
+
 def assemble(out: Path, field: int = 1, rule: str = "Split"):
     decision = checked(
         DECISION / "bench/Decision.json", "ddecad532bba6f1e774fdfccca852a7f30c230a679cc367686dfc89b4e7fccf5"
@@ -49,30 +74,8 @@ def assemble(out: Path, field: int = 1, rule: str = "Split"):
         "/lib/ld-musl-riscv64-prelim-r09.so.1",
     )
     robot = app / "src/robot"
-    entry = robot / "prelim.rs"
-    replace(entry, "mod plan;", "mod plan;\nmod finals;\nmod boot_time;")
-    # The paired P diagnostic is available even after a boot with no serial lead.
-    # Keep the ten-ball and preflight paths free of measurement work.
-    replace(entry, '        "--probe" => {', '        "--probe" => {\n            boot_time::report();')
     replace(app / "Cargo.toml", '[dev-dependencies]\nlibc = "0.2"', 'libc = "0.2"')
-    replace(
-        entry,
-        "            fs::metadata(t.file())?;",
-        "            fs::metadata(t.file())?;\n            finals::preflight(t, cfg)?;",
-    )
-    replace(entry, 'turn={:?} count={}",', 'turn={:?} count={} ten field={} rule={:?}",')
-    replace(
-        entry,
-        "                cfg.grab.grab_turn_count\n",
-        "                cfg.grab.grab_turn_count, finals::FIELD, finals::RULE\n",
-    )
-    replace(
-        entry,
-        '        "--once-approach" | "--once-race" => {',
-        '        "--once-race" => finals::race(t, cfg, start),\n        "--once-approach" => {',
-    )
-    replace(entry, 'let race = flag == "--once-race";', "let race = false;")
-    replace(entry, "&& !stop_requested() =>", "&& !stop_requested() && us(start) < 10_000_000 =>")
+    configure_entry(robot / "prelim.rs")
     with (app / "src/motor/status.rs").open("a") as status:
         status.write("\n" + (HERE / "encoder.rs").read_text())
     dst = robot / "prelim"

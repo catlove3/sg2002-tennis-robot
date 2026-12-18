@@ -2,24 +2,24 @@
   "qemu_only": true,
   "manual": {
     "stages_us": {
-      "entry": 52971,
-      "probe": 212185,
-      "drivers": 256027,
-      "fs": 306507,
-      "net": 310824,
-      "init": 370870,
-      "prompt": 776745,
-      "hook": 753354,
+      "entry": 53591,
+      "probe": 328483,
+      "drivers": 393072,
+      "fs": 486457,
+      "net": 497318,
+      "init": 623046,
+      "prompt": 1467769,
+      "hook": 1417071,
       "wifi": 0
     },
-    "internal_us": 723774,
-    "console_us": 723139,
-    "log": "9cf82a01025887b9f111e5e74be3dc2bb9a213c1b9313c66a030fda796f663a3"
+    "internal_us": 1414178,
+    "console_us": 1404298,
+    "log": "3cf7fcec313f8a94f3d6d518c859584e721cee14740d283b5313a21419014d9b"
   },
   "auto": {
     "qemu_only": true,
-    "source_root": "22fedd62367f82bb886d58a7a0b4253435853912286599456ed712df3ab948bc",
-    "app_sha256": "9d3cd6ac0e78fe4c1f4053b6388136b61d9668c49205c348c49fa9a62a98a562",
+    "source_root": "bf95d4ff6af634bab67291d7119f04c06ac1f4d338443c6af881933686007354",
+    "app_sha256": "f9ba25f2cfbb52f869f09794eca57c57b2058bd931f04ec6cd77e8b08656b05b",
     "virtual_kernel_sha256": "dcc6241c57bc13420e70366020048d7aeb045f4fe101dd12ce5b0ec6db65c546",
     "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
     "virtual_trials_added": 1,
@@ -33,15 +33,16 @@
     ],
     "stopped_at": "missing /dev/cvi-tpu0",
     "physical_first_motion_us": null,
-    "console_sha256": "a1123e7ea602416fc820604ba2fb1369f291a709fdb9ea72a2dd711e334337ac"
+    "console_sha256": "416852cd9bd995025113d53055a9711fe03480f05493ee5dadbbb2c6344ae250"
   },
   "physical_deployment": false,
-  "source_commit": "8ae92bb580fbe9bd59f97878e25163124eeaabe3",
+  "source_commit": "f7fe9423ccd38d0495b6adf03a846504a29c0768",
   "host_tests": {
-    "core": 118,
-    "application": 177,
+    "core": 128,
+    "application": 180,
     "uart": 10
   },
+  "c906_core_tests": 128,
   "c906_tests": [
     "board_caps_and_signs",
     "capture_faults_still_stop_moving_or_expired_views",
@@ -50,6 +51,9 @@
     "selected_route_and_tuning",
     "sensor_coordinates_and_rim",
     "stopped_camera_retries_one_read_not_one_per_buffer",
+    "stride_fails_closed_on_wheel_fault_or_expiry",
+    "stride_rejects_repeat_late_partial_and_disconnected_reads",
+    "stride_replays_empty_frame_then_reacquired_box_and_retries_eio_once",
     "ten_receipts_need_real_joints",
     "watch_forward_wheels"
   ],

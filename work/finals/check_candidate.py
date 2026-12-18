@@ -13,6 +13,9 @@ HERE = Path(__file__).resolve().parent
 FAST = HERE.parents[1] / "fastboot"
 BASE = HERE / "release/timing"
 CANDIDATE = HERE / "candidate"
+CORE = HERE.parent / "B07/kalman/decision/core/src"
+sys.path.insert(0, str(HERE.parents[1]))
+from work.finals.assemble import configure_entry  # noqa: E402
 
 
 def require(condition, message):
@@ -27,10 +30,18 @@ def hashes(path):
 def verify():
     old = hashes(BASE / "src.sha256")
     new = hashes(CANDIDATE / "src.sha256")
-    adapter = "app/src/robot/prelim/finals.rs"
+    sources = {"app/src/robot/prelim/finals.rs": HERE / "finals.rs"}
+    for name in ("control", "driver", "grasp", "motion", "sphere", "tracking_tests", "verified", "vision"):
+        sources[f"core/src/{name}.rs"] = CORE / f"{name}.rs"
     changed = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
-    require(changed == {adapter}, "unexpected source changes")
-    require(new[adapter] == sha256((HERE / "finals.rs").read_bytes()).hexdigest(), "stale source")
+    with tempfile.TemporaryDirectory() as folder:
+        entry = Path(folder) / "prelim.rs"
+        shutil.copyfile(HERE.parent / "prelim/src/prelim.rs", entry)
+        configure_entry(entry)
+        sources["app/src/robot/prelim.rs"] = entry
+        require(changed == set(sources), "unexpected source changes")
+        for name, path in sources.items():
+            require(new.get(name) == sha256(path.read_bytes()).hexdigest(), "stale source " + name)
     require((BASE / "app.lock").read_bytes() == (CANDIDATE / "app.lock").read_bytes(), "dependencies changed")
     manifest = hashes(CANDIDATE / "bin.sha256")
     require(set(manifest) == {"prelim", "app.lock"}, "invalid package")
