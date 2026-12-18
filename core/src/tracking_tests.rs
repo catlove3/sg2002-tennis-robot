@@ -22,6 +22,7 @@ struct Replay {
     commands: Vec<Command>,
     rolling_views: usize,
     feed_ticks: Option<i32>,
+    stalled_pivot: bool,
 }
 impl Replay {
     fn new(frames: Vec<Detections>) -> Self {
@@ -35,6 +36,7 @@ impl Replay {
             commands: vec![],
             rolling_views: 0,
             feed_ticks: None,
+            stalled_pivot: false,
         }
     }
 }
@@ -61,6 +63,10 @@ impl Backend for Replay {
     }
     fn command(&mut self, c: Command) -> Result<(), Fault> {
         self.commands.push(c);
+        if self.stalled_pivot && matches!(c, Command::Pulse { pivot: true, .. }) {
+            self.now += 700_000;
+            return Ok(());
+        }
         if let (
             Some(ticks),
             Command::Pulse {
@@ -430,5 +436,55 @@ fn ambiguous_moving_or_unmatched_boxes_cannot_grant_a_pick() {
         r.step = step;
         assert_eq!(confirm(&mut r), Err(Fault::NoJawEvidence));
         assert!(r.commands.is_empty());
+    }
+}
+
+#[test]
+fn a_failed_turn_at_the_waypoint_never_starts_the_long_straight() {
+    let cal = fixture();
+    for (yaw, expected_turns) in [(0.20, 2), (0.50, 1)] {
+        let mut r = Replay::new(vec![]);
+        r.stalled_pivot = true;
+        let (mut d, _) = at_range(&mut r, &cal, 0.8);
+        let pose = d.state.pose();
+        let target = pose.p + Point::polar(0.98, pose.yaw + yaw);
+        assert_eq!(d.measured_via(target, 176, 0.1), Err(Fault::Unconfirmed));
+        assert_eq!(r.commands.len(), expected_turns);
+        assert!(r
+            .commands
+            .iter()
+            .all(|c| matches!(c, Command::Pulse { pivot: true, .. })));
+    }
+}
+
+#[test]
+fn both_race_charts_keep_the_bend_outside_the_next_ball_and_clear_of_the_wall() {
+    for (field, path) in [
+        (
+            include_str!("../data/field1.map"),
+            include_str!("../data/15109.csv"),
+        ),
+        (
+            include_str!("../data/field2.map"),
+            include_str!("../data/29239.csv"),
+        ),
+    ] {
+        let course = Course::parse(field, path, Rule::Split).unwrap();
+        let legs = course.legs();
+        let index = legs.iter().position(|l| l.via).unwrap();
+        let via = legs[index];
+        let target = Driver::<Replay>::via_target(via, legs[index + 1]).unwrap();
+        assert!((target - via.target).norm() > 0.139);
+        assert!(target.y < 2.18);
+        let ball = legs[index + 2].target;
+        for (a, b) in [
+            (legs[index - 1].nominal.p, target),
+            (target, legs[index + 1].nominal.p),
+        ] {
+            let segment = b - a;
+            let local = (ball - a).rotated(-segment.arg());
+            let closest = Point::new(local.x.clamp(0., segment.norm()), 0.);
+            assert!((local - closest).norm() > 0.25);
+        }
     }
 }

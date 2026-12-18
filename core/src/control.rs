@@ -881,6 +881,48 @@ impl<B: Backend> Driver<'_, B> {
         Ok(())
     }
 
+    // Keep the outside of the bend clear of the next pickup. A long
+    // unobserved straight magnifies small heading errors after the pivot.
+    fn via_target(leg: Leg, next: Leg) -> Result<Point, Fault> {
+        let bend = angle((next.nominal.p - leg.target).arg() - leg.nominal.yaw);
+        let normal = leg.nominal.yaw - bend.signum() * std::f64::consts::FRAC_PI_2;
+        let target = leg.target + Point::polar(0.140, normal);
+        let margin = tactics().wall;
+        if ![target.x, target.y]
+            .iter()
+            .all(|v| (margin..=2.4 - margin).contains(v))
+        {
+            return Err(Fault::Course);
+        }
+        Ok(target)
+    }
+
+    fn measured_via(&mut self, target: Point, base: u32, settle: f64) -> Result<(), Fault> {
+        // The wheel regulator already includes predicted coast when braking.
+        // Give it the geometric turn and the remaining range, not durations
+        // corrected for a second open-loop coast.
+        for attempt in 0..=1 {
+            let z = self.model.stopped_pose(self.state.pose()).predict(target);
+            let yaw = angle(z.bearing - 0.5 * self.state.bias()[0] * z.range);
+            if yaw.abs() <= 0.045 {
+                break;
+            }
+            if attempt == 1 && yaw.abs() > 0.30 {
+                return Err(Fault::Unconfirmed);
+            }
+            let arc = self.state.compensated(0.5 * self.cal.track() * yaw, true);
+            self.pulse(self.cal.pulse(arc, true)?, true, base + 2 * attempt, 0.180)?;
+        }
+        let z = self.model.stopped_pose(self.state.pose()).predict(target);
+        if z.bearing.abs() > 0.10 {
+            return Err(Fault::Unconfirmed);
+        }
+        let go = self
+            .cal
+            .pulse(self.state.compensated(z.range, false), false)?;
+        self.pulse(go, false, base + 1, settle)
+    }
+
     fn leg(&mut self, mut leg: Leg, prev: Point, rest: &[Leg]) -> Result<(), Fault> {
         let stage = leg.stage() as u8;
         let base = 32 * u32::from(stage) + if leg.via { 16 } else { 0 };
@@ -984,6 +1026,11 @@ impl<B: Backend> Driver<'_, B> {
         };
         if planned {
             self.plant.tight_turn(true)?;
+        }
+        if leg.via && self.guarded && self.plant.predictive_vision() {
+            let next = *rest.first().ok_or(Fault::Course)?;
+            let target = Self::via_target(leg, next)?;
+            return self.measured_via(target, base, s.via.unwrap_or(0.10));
         }
         let mapped = if s.tracked || self.plant.predictive_vision() {
             self.state.aim(leg)
