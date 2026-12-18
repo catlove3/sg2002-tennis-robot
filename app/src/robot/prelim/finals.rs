@@ -7,7 +7,7 @@ use tennis_route::{
     calibration::{pwm, Calibration, Curve},
     control::{
         verified::{self, Approach, Departure, Evidence, Options, Rim},
-        Backend, Command, Receipt, Settings,
+        Backend, Command, Receipt, Settings, GAP_METRES, GAP_US,
     },
     counted::{Arrival, Clearance, Counted, Settling},
     course::{Course, Kind, Rule},
@@ -396,8 +396,74 @@ fn stopped_for_capture(braked: bool, boundary: Reading) -> bool {
     braked && boundary.previous.raw == boundary.latest.raw
 }
 
+// False means a transient UVC read failure. A partial buffer, a lost device,
+// or a failed TPU invocation must propagate as an error instead.
+fn camera_buffer(read: io::Result<()>) -> io::Result<bool> {
+    match read {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 4 | 11)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn in_stride(
+    kind: Kind,
+    rows: u16,
+    gap: &AtomicBool,
+    elapsed: impl Fn() -> u64,
+    mut read: impl FnMut() -> io::Result<Option<Image>>,
+) -> io::Result<Image> {
+    let first = read()?;
+    let missing = first.is_none();
+    if let Some(image) = first {
+        // A clipped, ambiguous or mismatching object is not a blank scene.
+        if image.w != 640
+            || image.h != i32::from(rows)
+            || (kind == Kind::Ball && !image.boxes.is_empty())
+            || (kind == Kind::Bin && image.red.is_some())
+            || elapsed() >= GAP_US / 2
+        {
+            return Ok(image);
+        }
+    }
+    ensure(
+        !stop_requested() && elapsed() < GAP_US / 2,
+        "ten camera gap too late",
+    )?;
+    gap.store(true, Ordering::Release);
+    if missing {
+        interruptible_wait(12);
+    }
+    ensure(
+        !stop_requested() && elapsed() < GAP_US,
+        "ten camera gap expired",
+    )?;
+    // One budget shared by an empty detection and a transient camera error.
+    let fresh = read()?.ok_or_else(|| io::Error::other("ten repeated camera error"))?;
+    ensure(
+        !stop_requested() && elapsed() < GAP_US,
+        "ten camera recovery late",
+    )?;
+    Ok(fresh)
+}
+
+fn check_gap(cfg: EncoderConfig, base: Snapshot, now: Snapshot, elapsed: u64) -> Result<()> {
+    if elapsed >= GAP_US || stop_requested() {
+        return Err(Fault::Deadline);
+    }
+    forward_progress(cfg, base, now, GAP_METRES)?;
+    let [l, r] = [0, 1].map(|i| f64::from(now.raw[i].wrapping_sub(base.raw[i])) * cfg.scale[i]);
+    if [l, r].iter().any(|d| !(-0.001..GAP_METRES).contains(d))
+        || (l - r).abs() > 0.010
+        || elapsed >= 65_000 && l.min(r) < 0.0003
+    {
+        return Err(Fault::InvalidMotion);
+    }
+    Ok(())
+}
+
 impl Board<'_> {
-    fn view(&mut self, kind: Kind, inspect: bool) -> Result<Evidence> {
+    fn view(&mut self, kind: Kind, inspect: bool, in_motion: bool) -> Result<Evidence> {
         motion_ok(self.car)?;
         let start = self.car.start;
         let boundary = self.last.ok_or(Fault::InvalidState)?;
@@ -407,6 +473,10 @@ impl Board<'_> {
         let elapsed = || us(start).saturating_sub(boundary.now_us);
         let mut retry = camera_retry(stopped_for_capture(self.braked, boundary), elapsed);
         let done = AtomicBool::new(false);
+        let gap = AtomicBool::new(false);
+        let coast = in_motion && !inspect && !self.braked;
+        let counts = self.p.counts;
+        let rows = self.p.sensor.rows;
         // CVI stays on this thread. A second reader owns the motor exclusively
         // until capture and inference finish. No simultaneous UART users.
         let (image, mut samples) = thread::scope(|s| -> Result<_> {
@@ -414,12 +484,26 @@ impl Board<'_> {
                 let mut hist = Vec::new();
                 let mut last = boundary.latest.at_us;
                 while !done.load(Ordering::Acquire) {
-                    if elapsed() > VIEW_TIMEOUT_US {
+                    let budget = if gap.load(Ordering::Acquire) {
+                        GAP_US
+                    } else {
+                        VIEW_TIMEOUT_US
+                    };
+                    if elapsed() >= budget || stop_requested() {
                         m.brake();
                         return Err(Fault::Deadline);
                     }
                     if us(start).saturating_sub(last) >= 18_000 {
-                        let snap = snapshot(m, start)?;
+                        let snap = snapshot(m, start).inspect_err(|_| {
+                            m.brake();
+                        })?;
+                        if gap.load(Ordering::Acquire) {
+                            check_gap(counts, boundary.latest, snap, elapsed()).inspect_err(
+                                |_| {
+                                    m.brake();
+                                },
+                            )?;
+                        }
                         last = snap.at_us;
                         hist.push(snap);
                     } else {
@@ -429,6 +513,18 @@ impl Board<'_> {
                 Ok(hist)
             });
             let get = (|| -> io::Result<Image> {
+                if coast {
+                    return in_stride(kind, rows, &gap, elapsed, || {
+                        let begin = us(start);
+                        if !camera_buffer(vision.camera.get_frame_into(&mut vision.frame))? {
+                            vision.dropped += 1;
+                            return Ok(None);
+                        }
+                        vision
+                            .infer_captured(begin, kind == Kind::Bin, false)
+                            .map(Some)
+                    });
+                }
                 if discard {
                     fresh_capture(
                         &mut vision.dropped,
@@ -455,6 +551,14 @@ impl Board<'_> {
         }
         if samples.len() > 10 || image.stamp <= boundary.now_us || end.latest.at_us < image.stamp {
             return Err(Fault::BadFrame);
+        }
+        if gap.load(Ordering::Acquire) {
+            check_gap(counts, boundary.latest, end.latest, elapsed())?;
+            println!(
+                "TEN_GAP {:?} wait_us={}",
+                kind,
+                end.now_us - boundary.now_us
+            );
         }
         self.history = samples;
         self.queued = Some(end);
@@ -758,10 +862,13 @@ impl Backend for Board<'_> {
         )
     }
     fn capture(&mut self, kind: Kind, _: u32) -> Result<Frame> {
-        Ok(self.view(kind, false)?.frame)
+        Ok(self.view(kind, false, false)?.frame)
+    }
+    fn capture_in_stride(&mut self, kind: Kind, _: u32) -> Result<Frame> {
+        Ok(self.view(kind, false, true)?.frame)
     }
     fn inspect(&mut self, kind: Kind, _: u32) -> Result<Evidence> {
-        self.view(kind, true)
+        self.view(kind, true, false)
     }
     fn action(&mut self, kind: Kind, _: f64) -> Result<Receipt> {
         self.move_arm(kind)
@@ -928,6 +1035,119 @@ mod tests {
             assert_eq!(attempts, expected_reads);
         }
     }
+    #[test]
+    fn stride_replays_empty_frame_then_reacquired_box_and_retries_eio_once() {
+        // R09 boot-00000020 had no detection at 4056907 us. The next
+        // complete box arrived at 4104146 us, with no stationary interval.
+        let image = |stamp, got_ball| Image {
+            w: 640,
+            h: 360,
+            begin: stamp - 4000,
+            stamp,
+            timing: Default::default(),
+            red_us: 0,
+            red: None,
+            boxes: if got_ball {
+                vec![Detection {
+                    bbox: crate::detector::Box2d {
+                        x: 309.4,
+                        y: 190.,
+                        w: 44.1,
+                        h: 41.6,
+                    },
+                    score: 0.666,
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let gap = AtomicBool::new(false);
+        for first in [Some(image(4056907, false)), None] {
+            gap.store(false, Ordering::Release);
+            let mut frames = [first, Some(image(4104146, true))].into_iter();
+            let got = in_stride(
+                Kind::Ball,
+                360,
+                &gap,
+                || 47_239,
+                || Ok(frames.next().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(got.stamp, 4104146);
+            assert_eq!(got.boxes.len(), 1);
+            assert!(gap.load(Ordering::Acquire));
+        }
+        gap.store(false, Ordering::Release);
+        let mut frames = [Some(image(4104146, true))].into_iter();
+        in_stride(
+            Kind::Ball,
+            360,
+            &gap,
+            || 47_239,
+            || Ok(frames.next().unwrap()),
+        )
+        .unwrap();
+        assert!(!gap.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stride_rejects_repeat_late_partial_and_disconnected_reads() {
+        for errno in [4, 5, 11] {
+            assert!(!camera_buffer(Err(io::Error::from_raw_os_error(errno))).unwrap());
+        }
+        assert!(camera_buffer(Err(io::Error::from_raw_os_error(19))).is_err());
+        assert!(camera_buffer(Err(io::ErrorKind::UnexpectedEof.into())).is_err());
+        for (age, attempts) in [(0, 2), (GAP_US / 2, 1)] {
+            let gap = AtomicBool::new(false);
+            let mut reads = 0;
+            assert!(in_stride(
+                Kind::Ball,
+                360,
+                &gap,
+                || age,
+                || {
+                    reads += 1;
+                    Ok(None)
+                }
+            )
+            .is_err());
+            assert_eq!(reads, attempts);
+        }
+        let mut reads = 0;
+        assert!(in_stride(
+            Kind::Ball,
+            360,
+            &AtomicBool::new(false),
+            || 0,
+            || {
+                reads += 1;
+                Err(io::Error::other("inference failed"))
+            }
+        )
+        .is_err());
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn stride_fails_closed_on_wheel_fault_or_expiry() {
+        let cfg = EncoderConfig {
+            scale: [-0.00004, 0.00004],
+            extrapolate: false,
+            update_speeds: true,
+        };
+        let base = Snapshot {
+            at_us: 0,
+            raw: [0, 0],
+        };
+        let check = |raw, at_us| check_gap(cfg, base, Snapshot { at_us, raw }, at_us);
+        assert_eq!(check([-425, 435], 90_000), Ok(()));
+        for pair in [[100, 200], [-440, 0], [-450, 100], [-1001, 1001], [0, 0]] {
+            assert_eq!(check(pair, 105_000), Err(Fault::InvalidMotion));
+        }
+        assert_eq!(check([-500, 505], GAP_US), Err(Fault::Deadline));
+    }
+
     #[test]
     fn first_ball_gate_replays_six_distinct_single_ball_starts() {
         // First logged 640x360 box and score in each distinct R09 race.

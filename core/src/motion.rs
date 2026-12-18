@@ -160,6 +160,13 @@ impl Rolling {
         }
         Ok(self.vl.abs().max(self.vr.abs()))
     }
+    pub(crate) fn forward_pair(&self) -> bool {
+        self.l > 0.
+            && self.r > 0.
+            && (0.005..=0.40).contains(&self.vl)
+            && (0.005..=0.40).contains(&self.vr)
+            && (self.vl - self.vr).abs() < 0.5 * self.track
+    }
     pub(crate) fn new(par: Response, cal: &Calibration) -> Result<Self, Fault> {
         par.validate()?;
         Ok(Self {

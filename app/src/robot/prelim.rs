@@ -267,6 +267,12 @@ impl Vision {
             || self.camera.get_frame_into(&mut self.frame),
             brake,
         )?;
+        self.infer_captured(begin, returning, inspect)
+    }
+
+    // Consume only a complete camera read. Inference errors must never be
+    // mistaken for transient camera errors by the moving ten-ball adapter.
+    fn infer_captured(&mut self, begin: u64, returning: bool, inspect: bool) -> io::Result<Image> {
         let stamp = us(self.start);
         let w = i32::from(self.frame.width);
         let h = i32::from(self.frame.height);

@@ -19,6 +19,7 @@ struct Replay {
     step: i32,
     predictive: bool,
     commands: Vec<Command>,
+    rolling_views: usize,
 }
 impl Replay {
     fn new(frames: Vec<Detections>) -> Self {
@@ -29,6 +30,7 @@ impl Replay {
             step: 0,
             predictive: true,
             commands: vec![],
+            rolling_views: 0,
         }
     }
 }
@@ -74,6 +76,10 @@ impl Backend for Replay {
             frame: self.capture(kind, key)?,
             rim: None,
         })
+    }
+    fn capture_in_stride(&mut self, kind: Kind, key: u32) -> Result<Frame, Fault> {
+        self.rolling_views += 1;
+        self.capture(kind, key)
     }
     fn action(&mut self, _: Kind, _: f64) -> Result<Receipt, Fault> {
         panic!("no real arm")
@@ -139,6 +145,69 @@ fn at_range<'a>(
 }
 fn ball(range: f64, bearing: f64) -> Detections {
     Detections::from_slice(&[Polar { range, bearing }], 0).unwrap()
+}
+
+#[test]
+fn bridge_needs_a_recent_fix_on_this_leg_and_braking_clearance() {
+    let cal = fixture();
+    for (end_range, age, permitted) in [
+        (0.437, 2_450_000, true),
+        (0.437, 3_100_000, false),
+        (0.300, 2_800_000, false),
+    ] {
+        let mut r = Replay::new(vec![ball(0.87, 0.), ball(end_range, 0.)]);
+        let (mut d, leg) = at_range(&mut r, &cal, 0.87);
+        // A surveyed map point alone never authorizes a rolling retry.
+        d.plant.step = 200;
+        d.model.drive(
+            Cruise {
+                left_pwm: 65,
+                right_pwm: 65,
+                seconds: 0.5,
+            },
+            &cal,
+        );
+        assert!(!d.can_bridge(leg, 100_000).unwrap());
+        assert!(d.observe(leg, false, 0).unwrap().0.is_some());
+        assert_eq!(d.plant.rolling_views, 0);
+        d.plant.now += age;
+        d.plant.ticks = ((0.87 - end_range) / 0.00004).round() as i32;
+        d.integrate(Default::default()).unwrap();
+        assert!(d.observe(leg, true, 1).unwrap().0.is_some());
+        assert_eq!(d.plant.rolling_views, usize::from(permitted));
+        assert_eq!(d.report.accepted, 2);
+        assert_eq!(d.report.terminal_images, 0);
+        assert!(
+            (d.state.pose().predict(d.state.aim(leg)).range - (end_range - 0.008)).abs() < 0.004
+        );
+    }
+}
+
+#[test]
+fn blank_followup_never_becomes_a_fix_or_another_rolling_retry() {
+    let cal = fixture();
+    let mut r = Replay::new(vec![ball(0.55, 0.), Detections::default()]);
+    let (mut d, leg) = at_range(&mut r, &cal, 0.55);
+    d.plant.step = 150;
+    d.model.drive(
+        Cruise {
+            left_pwm: 55,
+            right_pwm: 55,
+            seconds: 0.3,
+        },
+        &cal,
+    );
+    d.observe(leg, false, 0).unwrap();
+    d.settings.retries = 1;
+    // Mock aborts at the first command and records it.
+    assert_eq!(d.view(leg, true, 0), Err(Fault::Actuator));
+    assert!(matches!(
+        d.plant.commands.as_slice(),
+        [Command::Brake { .. }]
+    ));
+    assert_eq!(d.plant.rolling_views, 1);
+    assert_eq!(d.report.accepted, 1);
+    assert_eq!(d.reliable_views, 0);
 }
 fn confirm(plant: &mut Replay) -> Result<f64, Fault> {
     let cal = fixture();

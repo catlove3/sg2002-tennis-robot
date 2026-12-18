@@ -46,6 +46,10 @@ pub enum Receipt {
     Held,
     Opened,
 }
+/// Includes the original capture and inference. The platform must monitor
+/// both wheels and stop on timeout even if a camera call never returns.
+pub const GAP_US: u64 = 130_000;
+pub const GAP_METRES: f64 = 0.040;
 pub trait Backend {
     /// Use the joint pose/landmark posterior throughout the physical run.
     /// Requires tracked wheels and serial, timestamped observations.
@@ -105,6 +109,11 @@ pub trait Backend {
         Err(Fault::Actuator)
     }
     fn capture(&mut self, kind: Kind, key: u32) -> Result<Frame, Fault>;
+    /// Permit at most one replacement exposure on an uninterrupted cruise.
+    /// Do not synthesize an image or send a new drive command.
+    fn capture_in_stride(&mut self, kind: Kind, key: u32) -> Result<Frame, Fault> {
+        self.capture(kind, key)
+    }
     /// A separate detector can share a ball exposure if its pixels and
     /// serial are available before the wheel state is propagated.
     fn simultaneous_red(&self) -> bool {
@@ -295,9 +304,56 @@ impl<B: Backend> Driver<'_, B> {
             ..Default::default()
         }
     }
+    fn can_bridge(&mut self, leg: Leg, now: u64) -> Result<bool, Fault> {
+        if self.reliable_views == 0 || leg.via || !self.model.forward_pair() {
+            return Ok(false);
+        }
+        // This may be seconds after the last planned camera checkpoint.
+        // Account for both wheel travel and possible ball motion before
+        // evaluating uncertainty. A map prior has no last_seen timestamp.
+        self.state.world.advance_balls(now)?;
+        use crate::world::Landmark;
+        let id = match leg.kind {
+            Kind::Ball => Landmark::Ball(leg.id),
+            Kind::Bin => Landmark::Bin(leg.id),
+        };
+        let Some(target) = self.state.world.target(id) else {
+            return Ok(false);
+        };
+        let sigma = target.relative_sigma_m;
+        let fresh = target
+            .last_seen_us
+            .and_then(|t| now.checked_sub(t))
+            .is_some_and(|dt| dt <= 3_000_000);
+        let z = self
+            .model
+            .stopped_pose(self.state.pose())
+            .predict(self.state.aim(leg));
+        let clearance = leg.stand()
+            + if leg.kind == Kind::Ball {
+                self.preview_m
+            } else {
+                0.
+            };
+        let response = self.settings.response;
+        let brake =
+            self.model.measured_max()? * (response.brake + response.brake_delay + response.latch);
+        Ok(fresh
+            && sigma <= 0.045
+            && target.velocity.norm() < 0.04
+            && z.bearing.abs() < 0.12
+            && z.bearing.abs() + (2. * sigma).atan2(z.range) < 0.32
+            && z.range - clearance > 2. * sigma + brake + GAP_METRES + 0.020)
+    }
     fn observe(&mut self, leg: Leg, second: bool, key: u32) -> Result<(Option<Point>, i8), Fault> {
         let request = self.odometry.as_ref().map(Tracker::boundary);
-        let frame = self.plant.capture(leg.kind, key)?;
+        let bridge = self.plant.predictive_vision()
+            && self.can_bridge(leg, request.ok_or(Fault::BadFrame)?)?;
+        let frame = if bridge {
+            self.plant.capture_in_stride(leg.kind, key)?
+        } else {
+            self.plant.capture(leg.kind, key)?
+        };
         frame.validate(self.last_frame, leg.kind, self.settings.max_latency)?;
         self.last_frame = Some(frame.serial);
         self.report.images += 1;
