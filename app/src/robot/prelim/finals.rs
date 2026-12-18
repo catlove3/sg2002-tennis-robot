@@ -358,6 +358,7 @@ fn observe(sensor: SphereCamera, kind: Kind, image: &Image) -> Result<(Detection
         ));
     }
     let mut boxes = Vec::new();
+    let mut scores = Vec::new();
     for d in &image.boxes {
         let b = d.bbox;
         if ![b.x, b.y, b.w, b.h].into_iter().all(f32::is_finite) || b.w <= 0. || b.h <= 0. {
@@ -369,8 +370,9 @@ fn observe(sensor: SphereCamera, kind: Kind, image: &Image) -> Result<(Detection
         r.top = r.top.max(0.);
         r.bottom = r.bottom.min(f64::from(sensor.rows));
         boxes.push(r);
+        scores.push(d.score);
     }
-    Ok((sensor.balls(&boxes, Policy::Cap)?, None))
+    Ok((sensor.scored_balls(&boxes, Policy::Cap, &scores)?, None))
 }
 
 const VIEW_TIMEOUT_US: u64 = 215_000;
@@ -648,6 +650,9 @@ impl Board<'_> {
 }
 
 impl Backend for Board<'_> {
+    fn predictive_vision(&self) -> bool {
+        true
+    }
     fn encoder_config(&self) -> Option<EncoderConfig> {
         Some(self.p.counts)
     }

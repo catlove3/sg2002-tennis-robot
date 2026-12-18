@@ -44,6 +44,11 @@ pub enum Receipt {
     Opened,
 }
 pub trait Backend {
+    /// Use the joint pose/landmark posterior throughout the physical run.
+    /// Requires tracked wheels and serial, timestamped observations.
+    fn predictive_vision(&self) -> bool {
+        false
+    }
     /// Off by default. Only enable on a platform with measured exposure,
     /// synchronized paired wheels, arm feedback and verified clearances.
     fn sprint(&self) -> bool {
@@ -259,6 +264,34 @@ impl<B: Backend> Driver<'_, B> {
         }
         Ok(())
     }
+    fn to_exposure(&mut self, frame: Frame) -> Result<Option<crate::motion::Delta>, Fault> {
+        if let Some(tracker) = self.odometry.as_mut().filter(|_| frame.before > 0.) {
+            if !self.tracked {
+                return Err(Fault::BadFrame);
+            }
+            let reading = self.plant.encoders()?;
+            let (head, tail, travel) =
+                self.model
+                    .delayed_path(tracker, reading, self.plant.wheel_history()?, frame)?;
+            self.last_travel = travel;
+            head.apply(&mut self.state)?;
+            Ok(Some(tail))
+        } else if self.plant.predictive_vision() {
+            Err(Fault::BadFrame)
+        } else {
+            self.model.hold(frame.before).apply(&mut self.state)?;
+            Ok(None)
+        }
+    }
+    fn measured_motion(&self, frame: Frame) -> crate::wheels::Motion {
+        let [left, right] = self.last_travel;
+        let dt = frame.before + frame.after;
+        crate::wheels::Motion {
+            v: (left + right) / (2. * dt),
+            omega: (right - left) / (dt * self.cal.track()),
+            ..Default::default()
+        }
+    }
     fn observe(&mut self, leg: Leg, second: bool, key: u32) -> Result<(Option<Point>, i8), Fault> {
         let request = self.odometry.as_ref().map(Tracker::boundary);
         let frame = self.plant.capture(leg.kind, key)?;
@@ -269,27 +302,21 @@ impl<B: Backend> Driver<'_, B> {
             self.report.retried += 1
         }
         // Propagate to exposure, correct at that pose, then integrate the remaining latency.
-        let tail = if let Some(tracker) = self.odometry.as_mut().filter(|_| frame.before > 0.) {
-            if !self.tracked {
-                return Err(Fault::BadFrame);
-            }
-            let reading = self.plant.encoders()?;
-            let (head, tail, travel) =
-                self.model
-                    .delayed_path(tracker, reading, self.plant.wheel_history()?, frame)?;
-            self.last_travel = travel;
-            head.apply(&mut self.state)?;
-            Some(tail)
-        } else {
-            self.model.hold(frame.before).apply(&mut self.state)?;
-            None
-        };
+        let tail = self.to_exposure(frame)?;
         self.exposed_yaw = self.state.pose().yaw;
         let mut goal = None;
-        if let Some((z, target)) = self.state.view(leg, frame, request)? {
-            {
-                self.report.accepted += 1;
-                let now = self.state.pose();
+        let motion = self
+            .plant
+            .predictive_vision()
+            .then(|| self.measured_motion(frame));
+        if let Some((z, target)) = self.state.fuse(leg, frame, request, motion)? {
+            self.report.accepted += 1;
+            let now = self.state.pose();
+            let mark = if motion.is_some() {
+                // Already corrected by K at exposure and led to delivery.
+                // Reusing the same ray here would count its evidence twice.
+                target
+            } else {
                 let post = now.predict(target);
                 let weight = if leg.kind == Kind::Bin {
                     tactics().rim_fusion
@@ -300,10 +327,10 @@ impl<B: Backend> Driver<'_, B> {
                 };
                 let distance = post.range + weight * (z.range - post.range);
                 let bearing = post.bearing + 1.0 * angle(z.bearing - post.bearing);
-                let mark = now.p + Point::polar(distance, now.yaw + bearing);
-                self.plant.accepted(now, mark)?;
-                goal = Some(mark);
-            }
+                now.p + Point::polar(distance, now.yaw + bearing)
+            };
+            self.plant.accepted(now, mark)?;
+            goal = Some(mark);
         }
         if leg.kind == Kind::Ball && self.state.world.capacity() == 1 {
             if let Some(red) = self.plant.red_on_ball(frame.serial) {
@@ -894,7 +921,7 @@ impl<B: Backend> Driver<'_, B> {
                 && self.state.pose().predict(leg.target).range <= 0.85;
             self.plant.tight_turn(near || self.plant.sprint())?;
         }
-        let mapped = if s.tracked {
+        let mapped = if s.tracked || self.plant.predictive_vision() {
             self.state.aim(leg)
         } else {
             leg.target
@@ -1139,7 +1166,7 @@ impl<B: Backend> Driver<'_, B> {
                     return Err(Fault::Unconfirmed);
                 }
                 None => {
-                    goal = if s.tracked {
+                    goal = if s.tracked || self.plant.predictive_vision() {
                         self.state.aim(leg)
                     } else {
                         leg.target

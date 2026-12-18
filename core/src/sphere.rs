@@ -322,6 +322,27 @@ impl SphereCamera {
     /// Horizontal cuts give at most a turn direction. Never invent a range
     /// from a clipped horizontal span. Invalid inputs reject the entire frame.
     pub fn balls(self, boxes: &[Bounds], policy: Policy) -> Result<Detections, Fault> {
+        self.decode_balls(boxes, policy, None)
+    }
+    /// Preserve the score of the *same* box through cropping and rejection.
+    /// Scores are ordering information, not calibrated probabilities.
+    pub fn scored_balls(
+        self,
+        boxes: &[Bounds],
+        policy: Policy,
+        scores: &[f32],
+    ) -> Result<Detections, Fault> {
+        if boxes.len() != scores.len() || scores.iter().any(|s| !(0.0..=1.).contains(s)) {
+            return Err(Fault::BadFrame);
+        }
+        self.decode_balls(boxes, policy, Some(scores))
+    }
+    fn decode_balls(
+        self,
+        boxes: &[Bounds],
+        policy: Policy,
+        scores: Option<&[f32]>,
+    ) -> Result<Detections, Fault> {
         self.validate()?;
         if boxes.len() > MAX_POINTS {
             return Err(Fault::BadFrame);
@@ -334,7 +355,8 @@ impl SphereCamera {
         let mut count = 0;
         let mut left = false;
         let mut right = false;
-        for &b in boxes {
+        let mut noise_scale = [0.; MAX_POINTS];
+        for (i, &b) in boxes.iter().enumerate() {
             if !(0.0..=640.).contains(&b.left)
                 || !(b.left..=640.).contains(&b.right)
                 || !(0.0..=rows).contains(&b.top)
@@ -375,9 +397,15 @@ impl SphereCamera {
                 range: x.hypot(y),
                 bearing: y.atan2(x),
             };
+            if let Some(scores) = scores {
+                let scale = 1. + 2. * (0.80 - scores[i]).max(0.);
+                noise_scale[count] = scale * if cut { 1.5 } else { 1. };
+            }
             count += 1;
         }
-        Detections::from_slice(&pts[..count], i8::from(left) - i8::from(right))
+        let mut result = Detections::from_slice(&pts[..count], i8::from(left) - i8::from(right))?;
+        result.noise_scale = noise_scale;
+        Ok(result)
     }
 }
 
@@ -479,6 +507,20 @@ mod tests {
             }
         }
         assert!(n > 140);
+    }
+    #[test]
+    fn score_follows_the_box_that_survives_cropping() {
+        let c = cam(480, 0.106, 13.);
+        let side = Bounds::from_center(32., 130., 64., 96.);
+        let centre = Bounds::from_center(300., 200., 64., 64.);
+        let d = c
+            .scored_balls(&[side, centre], Policy::Cap, &[0.95, 0.40])
+            .unwrap();
+        assert_eq!(d.points().len(), 1);
+        assert_eq!(d.edge_hint(), 1);
+        assert!((d.noise_scale[0] - 1.8).abs() < 1e-6);
+        assert!(c.scored_balls(&[centre], Policy::Cap, &[]).is_err());
+        assert!(c.scored_balls(&[centre], Policy::Cap, &[f32::NAN]).is_err());
     }
     #[test]
     fn reject_malformed_boxes_and_partial_sides() {

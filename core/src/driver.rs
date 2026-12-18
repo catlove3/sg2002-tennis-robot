@@ -141,6 +141,15 @@ impl Estimate {
         frame: Frame,
         request: Option<u64>,
     ) -> Result<Option<(Polar, Point)>, Fault> {
+        self.fuse(leg, frame, request, None)
+    }
+    pub(crate) fn fuse(
+        &mut self,
+        leg: Leg,
+        frame: Frame,
+        request: Option<u64>,
+        measured: Option<Motion>,
+    ) -> Result<Option<(Polar, Point)>, Fault> {
         self.period = Some(frame.before + frame.after);
         let us = request
             .unwrap_or(self.last_us)
@@ -153,10 +162,22 @@ impl Estimate {
             .detections
             .points()
             .iter()
-            .map(|&p| {
+            .enumerate()
+            .map(|(i, &p)| {
                 let mut z = Sight::new(frame.kind, p);
                 if frame.kind == Kind::Ball {
                     z.lens = self.lens;
+                }
+                if measured.is_some() {
+                    // A neighbouring silhouette makes the centre less certain.
+                    // Keep an angular noise floor even on high-scoring boxes.
+                    let crowded = frame.detections.points().iter().enumerate().any(|(j, q)| {
+                        i != j && (p.bearing - q.bearing).abs() < 0.067 / p.range.min(q.range)
+                    });
+                    let scale = f64::from(frame.detections.noise_scale[i].max(1.))
+                        * if crowded { 1.5 } else { 1. };
+                    z.range_sigma *= scale;
+                    z.bearing_sigma = z.bearing_sigma.hypot(0.010) * scale;
                 }
                 z
             })
@@ -172,7 +193,13 @@ impl Estimate {
             }
             return Ok(None);
         }
-        let fixes = self.world.observe(us, &rays, Motion::default(), 0.)?;
+        // The board timestamps delivery, not exposure. Budget 20 ms of
+        // timestamp jitter along the measured relative velocity. Replay
+        // backends retain exact timestamps and the original observation law.
+        let timing = if measured.is_some() { 0.020 } else { 0. };
+        let fixes = self
+            .world
+            .observe(us, &rays, measured.unwrap_or_default(), timing)?;
         let id = match leg.kind {
             Kind::Ball => Landmark::Ball(leg.id),
             Kind::Bin => Landmark::Bin(leg.id),
@@ -188,5 +215,58 @@ impl Estimate {
             rays[fix.ray].z,
             self.world.frame.original(target.p + target.velocity * lead),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{course::Rule, geom::angle, vision::Detections};
+
+    #[test]
+    fn noisy_or_turning_camera_moves_the_posterior_less() {
+        let c = Course::example(1, Rule::Split).unwrap();
+        let leg = c.legs()[0];
+        let prior = c.start().predict(leg.target);
+        let update = |noise, omega, error| {
+            let mut e = Estimate::start(&c, None).unwrap();
+            let z = Polar {
+                bearing: prior.bearing + error,
+                ..prior
+            };
+            let mut d = Detections::from_slice(&[z], 0).unwrap();
+            d.noise_scale[0] = noise;
+            let frame = Frame {
+                kind: leg.kind,
+                serial: 1,
+                before: 0.010,
+                after: 0.045,
+                detections: d,
+            };
+            let motion = Motion {
+                omega,
+                ..Default::default()
+            };
+            e.fuse(leg, frame, Some(0), Some(motion))
+                .unwrap()
+                .map(|(_, mark)| {
+                    let z = e.pose().predict(mark);
+                    let sigma = e
+                        .world
+                        .target(Landmark::Ball(leg.id))
+                        .unwrap()
+                        .relative_sigma_m;
+                    (angle(z.bearing - prior.bearing), sigma)
+                })
+        };
+        let (clear, sigma) = update(1., 0., 0.035).unwrap();
+        assert!(clear > 0. && clear < 0.035);
+        for (b, s) in [
+            update(2., 0., 0.035).unwrap(),
+            update(1., 1.6, 0.035).unwrap(),
+        ] {
+            assert!(b > 0. && b < clear && s > sigma);
+        }
+        assert!(update(1., 0., 0.6).is_none());
     }
 }

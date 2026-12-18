@@ -108,6 +108,8 @@ impl Camera {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Detections {
     points: [Polar; MAX_POINTS],
+    // Extra optical uncertainty, indexed after discarding invalid boxes.
+    pub(crate) noise_scale: [f32; MAX_POINTS],
     n: usize,
     hint: i8,
 }
