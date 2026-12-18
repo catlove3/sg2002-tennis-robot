@@ -312,9 +312,16 @@ impl Window {
         let Some(z) = Self::candidate(ev) else {
             return self.reset_hits();
         };
-        self.jaw_point(z, exposure, opt, ahead)
+        self.jaw_point(z, exposure, opt, ahead, 0.300)
     }
-    fn jaw_point(&mut self, z: Polar, exposure: f64, opt: Options, ahead: f64) -> Decision {
+    fn jaw_point(
+        &mut self,
+        z: Polar,
+        exposure: f64,
+        opt: Options,
+        ahead: f64,
+        span_s: f64,
+    ) -> Decision {
         if (z.range - crate::GRIP - ahead).abs() > opt.range_tolerance
             || z.bearing.abs() > opt.bearing_tolerance
         {
@@ -332,7 +339,7 @@ impl Window {
         if self.hits == 2 {
             self.since = Some(exposure)
         }
-        if self.hits < 4 || !self.since.is_some_and(|t| exposure - t >= 0.300 - 1e-9) {
+        if self.hits < 4 || !self.since.is_some_and(|t| exposure - t >= span_s - 1e-9) {
             return Decision::Wait;
         }
         for a in self.sight {
@@ -875,8 +882,9 @@ impl<B: Backend> Driver<'_, B> {
             match correction.map(Decision::Adjust).unwrap_or(action) {
                 Decision::Wait => (),
                 Decision::Pass => {
-                    if self.adaptive.is_some() {
-                        // Keep the stationary budget even if frames arrive faster.
+                    if self.adaptive.is_some() && !filtered {
+                        // Only the tracked ball path proves a wheel stop on
+                        // every image. Keep the timed check on the other paths.
                         let hold = if leg.kind == Kind::Bin { 0.45 } else { 0.60 };
                         if elapsed + 1e-9 < hold {
                             if total >= 4.0 {
@@ -904,7 +912,10 @@ impl<B: Backend> Driver<'_, B> {
                     return Ok(elapsed.min(allowance));
                 }
                 Decision::Adjust(z) => {
-                    if tries >= opt.trim_limit || elapsed < 0.390 || opt.max_frames - j <= 4 {
+                    if tries >= opt.trim_limit
+                        || (!filtered && elapsed < 0.390)
+                        || opt.max_frames - j <= 4
+                    {
                         continue;
                     }
                     let id = 9000 + leg.stage() as u32 * 8 + u32::from(tries) * 2;

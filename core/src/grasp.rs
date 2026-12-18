@@ -97,7 +97,8 @@ impl Window {
         if inside(raw) && inside(at_stop) {
             // Only this exposure can earn a hit. Test stability and aim the
             // optional metered feed with the posterior, never the raw box.
-            return self.jaw_point(at_stop, exposure, opt, ahead);
+            // Each of the four views already has a measured wheel stop.
+            return self.jaw_point(at_stop, exposure, opt, ahead, 0.);
         }
         // Suppress each disputed axis separately. A noisy distance must not
         // add a backward command to a well-supported turn, or vice versa.
@@ -119,7 +120,7 @@ impl Window {
             bearing: if turn { at_stop.bearing } else { 0. },
         };
         // Retain the two consistent, same-sign observations required by suggest().
-        self.jaw_point(trim, exposure, opt, ahead)
+        self.jaw_point(trim, exposure, opt, ahead, 0.)
     }
 }
 

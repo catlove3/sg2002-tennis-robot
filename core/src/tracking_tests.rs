@@ -260,7 +260,7 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
         assert_eq!(obs.points().len(), 1);
         // 40 micrometres per tick. Readbacks cover 55, 10 and 90 mm.
         for (ticks, expected) in [
-            (1375, Ok(0.60)),
+            (1375, Ok(0.188)),
             (250, Err(Fault::NoJawEvidence)),
             (2250, Err(Fault::NoJawEvidence)),
         ] {
@@ -278,7 +278,7 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
                 expected,
                 "rows={rows} ticks={ticks}"
             );
-            assert!(d.report.terminal_images >= 13);
+            assert_eq!(d.report.terminal_images, 4);
             let [Command::Pulse { key: 8001, cmd, .. }] = d.plant.commands.as_slice() else {
                 panic!("unexpected feed {:?}", d.plant.commands)
             };
@@ -343,9 +343,9 @@ fn centred_jitter_passes_with_fresh_evidence_without_a_pulse() {
     before.predictive = false;
     assert_eq!(confirm(&mut before), Err(Fault::NoJawEvidence));
     let mut after = Replay::new(frames);
-    assert_eq!(confirm(&mut after), Ok(0.60));
+    assert_eq!(confirm(&mut after), Ok(0.188));
     assert!(after.commands.is_empty());
-    assert!(after.now >= 700_000);
+    assert_eq!(after.now, 288_000);
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn braking_does_not_spend_the_stationary_ball_views() {
         ..Options::example()
     };
     for (step, stop, seen, expected, passed) in [
-        (35, Some(12), true, 22, true),
+        (35, Some(12), true, 17, true),
         (35, None, true, 32, false),
         (0, None, false, 18, false),
         (35, Some(12), false, 31, false),
@@ -402,6 +402,16 @@ fn sustained_real_offset_still_requests_the_correct_direction() {
         };
         assert!(cmd.settled_metres * (distance - GRIP) > 0.);
     }
+}
+
+#[test]
+fn missing_image_restarts_the_four_fresh_observations() {
+    let mut frames = vec![ball(GRIP, 0.); 8];
+    frames[3] = Detections::default();
+    let mut r = Replay::new(frames);
+    let seconds = confirm(&mut r).unwrap();
+    assert!((seconds - 8. * 0.047).abs() < 1e-9);
+    assert!(r.commands.is_empty());
 }
 
 #[test]
