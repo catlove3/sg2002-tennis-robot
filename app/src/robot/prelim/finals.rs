@@ -234,6 +234,7 @@ struct Board<'a> {
     queued: Option<Reading>,
     history: Vec<Snapshot>,
     discard: bool,
+    braked: bool,
     brake_latched: bool,
     target: Option<(f64, f64, f64)>,
     holding: bool,
@@ -242,11 +243,13 @@ struct Board<'a> {
 impl Board<'_> {
     fn brake(&mut self) -> Result<()> {
         self.car.brake().map_err(transport)?;
+        self.braked = true;
         self.discard = true;
         Ok(())
     }
     fn drive(&mut self, l: i16, r: i16) -> Result<()> {
         motion_ok(self.car)?;
+        self.braked = false;
         self.car
             .m
             .drive(request(l, self.t, self.cfg)?, request(r, self.t, self.cfg)?);
@@ -370,6 +373,27 @@ fn observe(sensor: SphereCamera, kind: Kind, image: &Image) -> Result<(Detection
     Ok((sensor.balls(&boxes, Policy::Cap)?, None))
 }
 
+const VIEW_TIMEOUT_US: u64 = 215_000;
+
+// fresh_capture calls this before its interruptible 12 ms wait. It alone
+// classifies EIO/EINTR/EAGAIN and requires a new, complete camera buffer.
+// Share one retry across flushing a buffered frame and taking the real one.
+fn camera_retry(stopped: bool, elapsed_us: impl Fn() -> u64) -> impl FnMut() -> io::Result<()> {
+    let mut available = stopped;
+    move || {
+        ensure(
+            std::mem::take(&mut available)
+                && !stop_requested()
+                && elapsed_us() < VIEW_TIMEOUT_US - 12_000,
+            "ten camera retry unavailable",
+        )
+    }
+}
+
+fn stopped_for_capture(braked: bool, boundary: Reading) -> bool {
+    braked && boundary.previous.raw == boundary.latest.raw
+}
+
 impl Board<'_> {
     fn view(&mut self, kind: Kind, inspect: bool) -> Result<Evidence> {
         motion_ok(self.car)?;
@@ -378,6 +402,8 @@ impl Board<'_> {
         let m = &mut self.car.m;
         let vision = &mut self.vision;
         let discard = inspect && self.discard;
+        let elapsed = || us(start).saturating_sub(boundary.now_us);
+        let mut retry = camera_retry(stopped_for_capture(self.braked, boundary), elapsed);
         let done = AtomicBool::new(false);
         // CVI stays on this thread. A second reader owns the motor exclusively
         // until capture and inference finish. No simultaneous UART users.
@@ -386,7 +412,7 @@ impl Board<'_> {
                 let mut hist = Vec::new();
                 let mut last = boundary.latest.at_us;
                 while !done.load(Ordering::Acquire) {
-                    if us(start).saturating_sub(boundary.now_us) > 215_000 {
+                    if elapsed() > VIEW_TIMEOUT_US {
                         m.brake();
                         return Err(Fault::Deadline);
                     }
@@ -402,15 +428,19 @@ impl Board<'_> {
             });
             let get = (|| -> io::Result<Image> {
                 if discard {
-                    vision.camera.get_frame_into(&mut vision.frame)?;
+                    fresh_capture(
+                        &mut vision.dropped,
+                        || vision.camera.get_frame_into(&mut vision.frame),
+                        &mut retry,
+                    )?;
                 }
-                // Stop the run on any failed capture, even a recoverable one.
-                vision.next(kind == Kind::Bin, false, || {
-                    Err(io::Error::other("lost ten frame"))
-                })
+                vision.next(kind == Kind::Bin, false, retry)
             })();
             done.store(true, Ordering::Release);
             let hist = reader.join().map_err(|_| Fault::Actuator)??;
+            if elapsed() > VIEW_TIMEOUT_US {
+                return Err(Fault::Deadline);
+            }
             Ok((get.map_err(transport)?, hist))
         })?;
         if inspect {
@@ -779,9 +809,10 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     println!("TEN_START field={FIELD} rule={RULE:?} chart={CHART} balls=10");
     let mut vision = Vision::open(t, start)?;
     let p = Profile::new(t, cfg, vision.camera.info().height).map_err(err)?;
-    check_start(p.sensor, || {
-        vision.next(false, false, || Err(io::Error::other("camera preflight")))
-    })?;
+    // No actuator is open yet. Allow at most one failed read across both images.
+    let preflight = Instant::now();
+    let mut retry = camera_retry(true, || us(preflight));
+    check_start(p.sensor, || vision.next(false, false, &mut retry))?;
     let mut car = Car::open(t, cfg, start, true)?;
     let mut board = Board {
         car: &mut car,
@@ -793,6 +824,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         queued: None,
         history: Vec::new(),
         discard: true,
+        braked: false,
         brake_latched: false,
         target: None,
         holding: false,
@@ -827,6 +859,69 @@ mod tests {
         cfg.motor.speed_scale = 50;
         cfg.motor.ppr = 4680;
         (t, cfg)
+    }
+    #[test]
+    fn stopped_camera_retries_one_read_not_one_per_buffer() {
+        // Trial 20: one EIO after lift, then CAPTURE_RECOVERED retries=1.
+        let mut dropped = 0;
+        let mut retry = camera_retry(true, || 30_000);
+        let mut reads = [5, 0].into_iter();
+        fresh_capture(
+            &mut dropped,
+            || match reads.next().unwrap() {
+                0 => Ok(()),
+                code => Err(io::Error::from_raw_os_error(code)),
+            },
+            &mut retry,
+        )
+        .unwrap();
+        assert_eq!((dropped, reads.len()), (1, 0));
+        let mut attempts = 0;
+        assert!(fresh_capture(
+            &mut dropped,
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            retry
+        )
+        .is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn capture_faults_still_stop_moving_or_expired_views() {
+        let s = Snapshot {
+            at_us: 10_000,
+            raw: [-4, 7],
+        };
+        let mut pair = Reading {
+            previous: s,
+            latest: Snapshot { at_us: 20_000, ..s },
+            now_us: 21_000,
+        };
+        assert!(stopped_for_capture(true, pair));
+        assert!(!stopped_for_capture(false, pair));
+        pair.latest.raw[0] -= 1;
+        assert!(!stopped_for_capture(true, pair));
+        for (stopped, age, errno, expected_reads) in [
+            (false, 0, 5, 1),
+            (true, VIEW_TIMEOUT_US - 12_000, 5, 1),
+            (true, 0, 19, 1),
+            (true, 0, 5, 2),
+        ] {
+            let mut attempts = 0;
+            let result = fresh_capture(
+                &mut 0,
+                || {
+                    attempts += 1;
+                    Err(io::Error::from_raw_os_error(errno))
+                },
+                camera_retry(stopped, || age),
+            );
+            assert!(result.is_err());
+            assert_eq!(attempts, expected_reads);
+        }
     }
     #[test]
     fn first_ball_gate_replays_six_distinct_single_ball_starts() {
