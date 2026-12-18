@@ -171,15 +171,16 @@ fn ball(range: f64, bearing: f64) -> Detections {
 #[test]
 fn bridge_needs_a_recent_fix_on_this_leg_and_braking_clearance() {
     let cal = fixture();
-    for (end_range, age, permitted) in [
-        (0.437, 2_450_000, true),
-        (0.437, 3_100_000, false),
-        (0.300, 2_800_000, false),
+    for (end_range, age, step, permitted) in [
+        (0.437, 2_450_000, 200, true),
+        (0.437, 3_100_000, 200, false),
+        (0.300, 2_800_000, 200, false),
+        (0.540, 1_200_000, 380, false),
     ] {
         let mut r = Replay::new(vec![ball(0.87, 0.), ball(end_range, 0.)]);
         let (mut d, leg) = at_range(&mut r, &cal, 0.87);
         // A surveyed map point alone never authorizes a rolling retry.
-        d.plant.step = 200;
+        d.plant.step = step;
         d.model.drive(
             Cruise {
                 left_pwm: 65,
@@ -199,7 +200,10 @@ fn bridge_needs_a_recent_fix_on_this_leg_and_braking_clearance() {
         assert_eq!(d.report.accepted, 2);
         assert_eq!(d.report.terminal_images, 0);
         assert!(
-            (d.state.pose().predict(d.state.aim(leg)).range - (end_range - 0.008)).abs() < 0.004
+            (d.state.pose().predict(d.state.aim(leg)).range
+                - (end_range - 0.00004 * f64::from(step)))
+            .abs()
+                < 0.004
         );
     }
 }
@@ -246,7 +250,7 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
         lens.sensor.rows = rows;
         lens.sensor.cy = f64::from(rows) / 2.;
         let centre = Polar {
-            range: GRIP + 0.055,
+            range: GRIP + 0.070,
             bearing: 0.,
         };
         // At 360 rows the lower edge cuts above the widest section.
@@ -258,11 +262,11 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
             .scored_balls(&[b], Policy::Cap, &[0.78])
             .unwrap();
         assert_eq!(obs.points().len(), 1);
-        // 40 micrometres per tick. Readbacks cover 55, 10 and 90 mm.
+        // 40 micrometres per tick. Readbacks cover 70, 10 and 110 mm.
         for (ticks, expected) in [
-            (1375, Ok(0.188)),
+            (1750, Ok(0.188)),
             (250, Err(Fault::NoJawEvidence)),
-            (2250, Err(Fault::NoJawEvidence)),
+            (2750, Err(Fault::NoJawEvidence)),
         ] {
             let mut r = Replay::new(vec![obs; 18]);
             r.feed_ticks = Some(ticks);
@@ -272,7 +276,7 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
             assert!(verified::Approach::Guarded(profile)
                 .use_preview(opt, Some((lens.sensor, cal.top())))
                 .unwrap());
-            d.preview_m = profile.motion.advance_m;
+            d.preview_m = 0.070;
             assert_eq!(
                 d.confirm(leg, opt, leg.target),
                 expected,
@@ -283,7 +287,7 @@ fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
                 panic!("unexpected feed {:?}", d.plant.commands)
             };
             assert!(
-                (cmd.settled_metres - 0.055).abs() < 0.001,
+                (cmd.settled_metres - 0.070).abs() < 0.001,
                 "rows={rows} obs={:?} cmd={cmd:?}",
                 obs.points()
             );

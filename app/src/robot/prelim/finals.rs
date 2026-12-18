@@ -107,7 +107,9 @@ impl Profile {
         let a = tennis_route::tactics::tactics();
         let approach = Approach::Guarded(verified::Adaptive {
             motion: Counted {
-                advance_m: 0.055,
+                // Inspect at 280 mm while more of the ball is visible.
+                // Measured wheel travel still ends at the 210 mm grip point.
+                advance_m: 0.070,
                 settling: Settling::Images,
                 clearance: Clearance::Inward {
                     wall_margin: a.wall,

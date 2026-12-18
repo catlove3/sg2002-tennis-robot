@@ -50,6 +50,9 @@ pub enum Receipt {
 /// both wheels and stop on timeout even if a camera call never returns.
 pub const GAP_US: u64 = 130_000;
 pub const GAP_METRES: f64 = 0.040;
+// At 260 mm/s a full 130 ms retry costs 33.8 mm. At higher speeds
+// keep the first frame and let the normal brake/reacquisition path run.
+const GAP_MAX_SPEED: f64 = 0.260;
 pub trait Backend {
     /// Use the joint pose/landmark posterior throughout the physical run.
     /// Requires tracked wheels and serial, timestamped observations.
@@ -336,9 +339,10 @@ impl<B: Backend> Driver<'_, B> {
                 0.
             };
         let response = self.settings.response;
-        let brake =
-            self.model.measured_max()? * (response.brake + response.brake_delay + response.latch);
+        let speed = self.model.measured_max()?;
+        let brake = speed * (response.brake + response.brake_delay + response.latch);
         Ok(fresh
+            && speed <= GAP_MAX_SPEED
             && sigma <= 0.045
             && target.velocity.norm() < 0.04
             && z.bearing.abs() < 0.12
