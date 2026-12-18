@@ -1,18 +1,18 @@
 # 12 月 19 日 · AKA-00 十球实车程序
 
-原卡已装入[十球修订版](candidate/prelim)，摘要前缀为 `9da600bbaac0`。100 MiB 系统分区回读校验通过，保留 **M 待机**和原有的 22 轮计数。[本次安装记录](candidate/install.json) · [上版计时数据](../../fastboot/README.md)
+原卡已装入[十球审查版](review/prelim)，摘要前缀为 `5cfe2f52a258`。100 MiB 系统分区回读校验通过，保留 **M 待机**和原有的 22 轮计数。[本次安装记录](review/install.json) · [上版计时数据](../../fastboot/README.md)
 
-桌面「小车控制」的 **S** 读模式，**V** 读版本，**P** 读计时，**R** 当场执行一次十球任务。**B** 保存上电自动跑，从下次开机起先尝试任务，结束后才启动无线控制。旧版桌面 U 指向初赛包。约 4.7 秒待机、11.1 秒开始接受电脑连接是[旧计时版](release/timing/prelim)的实测数据，修订版尚未实车复测。
+桌面「小车控制」的 **S** 读模式，**V** 读版本，**P** 读计时，**R** 当场执行一次十球任务。**B** 保存上电自动跑，从下次开机起先尝试任务，结束后才启动无线控制。旧版桌面 U 指向初赛包。约 4.7 秒待机、11.1 秒开始接受电脑连接是[旧计时版](release/timing/prelim)的实测数据，审查版尚未实车复测。
 
 **空手默认张爪。** 十球任务自检通过后，先张爪归位再发车，每次放球确认后张着爪去找下一个球。下臂时再发一次张开指令，与下降一同等待。M 待机不主动动臂。[实车动作与模拟器的区别](sim/README.md#空手时夹爪的状态)
 
-## 待上车的改动
+## 本次装车的改动
 
-**本次审查的[新候选程序](review/prelim)还没有写卡。** 源码提交 `2356a07`，程序摘要前缀 `5cfe2f52a258`。场地仍选图 1、双桶各五球、路线 15109。保持原车输出上限、相机模型、夹爪标定和关节回读。路线上第三次送球的实际绕行目标向弯外移动 140 mm，规划表文件保持原样。
+**[十球审查版](review/prelim)已写卡，未在实车上启动。** 源码提交 `2356a07`，程序摘要前缀 `5cfe2f52a258`。场地仍选图 1、双桶各五球、路线 15109。保持原车输出上限、相机模型、夹爪标定和关节回读。路线上第三次送球的实际绕行目标向弯外移动 140 mm，规划表文件保持原样。
 
 [轮速与制动](finals.rs)改为按底盘指令量程估计速度，接入转向制动前后的双轮计数。车端新增 `TEN_BRAKE` 日志。`class=1` 表示轮速衰减快，`class=2` 表示衰减慢。没有有效判断时沿用 84 毫秒的初始制动参数。这是预测余滑所用的时间常数，不代表刹车后固定等待 84 毫秒。
 
-**[两组新场景](sim/review.md)中，限速模型里的碰撞明显减少，速度仍需实测。** 当前路线在限速模型下最终完成 528/1,024 局，完成局均时 137.74 秒，均超过两分钟。在标准 360 行模型下，候选比原卡版多 30 局在两分钟内完成。480 行对照和旧批次的两分钟完成数有回落。
+**[两组新场景](sim/review.md)中，限速模型里的碰撞明显减少，速度仍需实测。** 当前路线在限速模型下最终完成 528/1,024 局，完成局均时 137.74 秒，均超过两分钟。在标准 360 行模型下，审查版比上一版多 30 局在两分钟内完成。480 行对照和旧批次的两分钟完成数有回落。
 
 [离线检查记录](review/verified.json)包括 327 项主机测试、149 项 C906 模拟器测试和 M、B 临时盘启动。启动试验止于缺少 TPU，没有验证真车运动。以下命令在项目根目录核对候选包。只有本机具备私有系统盘副本和缓存内核时才使用 `--qemu`。
 
@@ -21,7 +21,7 @@ sha256sum -c --quiet work/finals/review/SHA256SUMS
 /usr/bin/python3 -B work/finals/check_review.py
 ```
 
-## 原卡上的修订版
+## 上一版十球程序
 
 [配对仿真](sim/retest.md)采用路线 15109、640 × 360 默认镜头。最后一批 256 局里，计时版、首版滤波、修订版分别有 16、5、173 局在两分钟内投完。修订版在 90 秒时平均入桶 5.98 个。64 局复合干扰中有 7 局最终完成，均超过两分钟。转弯制动的实车效果仍待验证。
 
@@ -96,7 +96,7 @@ git archive 966696a work/finals work/B07/kalman/decision/core/src work/prelim/as
 | 左桶中心 | 150 | 2250 | |
 | 右桶中心 | 2250 | 2250 | |
 
-## 原卡修订版的真机接口与限制
+## 上一版的真机接口与限制
 
 - 版本对齐 [12 月 17 日的 ten](../B07/kalman/decision/ten/README.md)。[装配脚本](assemble.py)与回放的 release 分支共用 decision/core 和 ten/arm.rs。冻结的 [Decision.json](../B07/kalman/decision/bench/Decision.json) 负责选择图表和主要控制参数。八张路线表和机械臂文件均验 SHA-256。仿真的常规与漂移组完成 192/192，复合干扰组完成 11/64。仿真中的加载、时延、轮速和关节模型与实机有差异，真车尚未跑十球。
 - [实车适配](finals.rs)接入 R09 的 `--once-race`。控制器使用 `verified::run_tuned`、Guarded、Retreat80、近处球框 Cap 及桶轮廓检测。沿用模型 7、UART1 底盘、UART2 机械臂和原车标定。旧的 `--once-approach` 仍是独立的单球接近诊断。没有刷底盘或改电脑的启动键。
@@ -107,9 +107,9 @@ git archive 966696a work/finals work/B07/kalman/decision/core/src work/prelim/as
 
 ## 复核和回退
 
-12 月 19 日只替换了 `/usr/bin/prelim`。Windows 备份目录为 `%LOCALAPPDATA%\aka00-device\fastboot-20261218`。旧程序 `prelim-before-ten-sync` 与发布的[计时版](release/timing/prelim)逐字节相同。写卡前已用最新分区副本模拟 M、B 两种启动，并在内存中验证安装和回退。卡上未切换模式。
+12 月 19 日 02:51 仅替换 `/usr/bin/prelim`。系统分区写入 292 个 4 KiB 块，完整回读与临时盘一致，启动分区保持不变。原卡备份和回退工具保存在 Windows 本机的 `%LOCALAPPDATA%\aka00-device\fastboot-20261218` 目录。程序备份 `prelim-before-ten-review` 与[上一版](candidate/prelim)逐字节一致，系统分区备份为 `before-ten-sync-20261219-025005.ext4`。
 
-仅当系统分区仍与[这次写卡回执](candidate/install.json)完全一致时，才可在关车取卡、插入原读卡器后，从该目录的管理员 PowerShell 运行 `.\InstallTenSync.ps1 -Action Restore`。确认新生成的 `ten-sync-*.log` 末行为 `COMPLETE` 后，用 `.\CameraKernel.ps1 -Action Eject` 弹出。开过机后，分区可能已经变化。此时先重新备份，在最新分区副本里只还原程序，再验证写回，避免覆盖日志、配对和标定。
+仅当系统分区仍与[本次回执](review/install.json)的回读摘要一致时，才可在关机取卡并插入原读卡器后，从上述目录的管理员 PowerShell 运行 `.\InstallTenReview.ps1 -Action Restore`。确认新生成的 `ten-review-*.log` 末行为 `COMPLETE` 后，用 `.\CameraKernel.ps1 -Action Eject` 弹出。开过机后如分区有变化，先备份最新分区，在副本里只还原程序，核验后再写回，保留日志、配对和标定。旧的 `InstallTenSync.ps1` 对应[上一次安装](candidate/install.json)。
 
 [构建](build.sh)沿用本机已缓存的工具链，以隔离目录运行。下列命令不访问真实设备。新建任务使用新名字。参数可选图 1、2 以及 Split、Either、Left、Right，变更需要重新构建和验证。
 
