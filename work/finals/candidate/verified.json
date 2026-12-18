@@ -1,0 +1,57 @@
+{
+  "qemu_only": true,
+  "manual": {
+    "stages_us": {
+      "entry": 52971,
+      "probe": 212185,
+      "drivers": 256027,
+      "fs": 306507,
+      "net": 310824,
+      "init": 370870,
+      "prompt": 776745,
+      "hook": 753354,
+      "wifi": 0
+    },
+    "internal_us": 723774,
+    "console_us": 723139,
+    "log": "9cf82a01025887b9f111e5e74be3dc2bb9a213c1b9313c66a030fda796f663a3"
+  },
+  "auto": {
+    "qemu_only": true,
+    "source_root": "22fedd62367f82bb886d58a7a0b4253435853912286599456ed712df3ab948bc",
+    "app_sha256": "9d3cd6ac0e78fe4c1f4053b6388136b61d9668c49205c348c49fa9a62a98a562",
+    "virtual_kernel_sha256": "dcc6241c57bc13420e70366020048d7aeb045f4fe101dd12ce5b0ec6db65c546",
+    "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
+    "virtual_trials_added": 1,
+    "boot_order": [
+      "P2_START R09",
+      "R09_UART servo=1 bucket=1",
+      "[R09] EXIT ",
+      "P2_DEBUG_READY R09",
+      "P2_WIFI_CHECK_OK",
+      "P2_WIFI_WAIT bind"
+    ],
+    "stopped_at": "missing /dev/cvi-tpu0",
+    "physical_first_motion_us": null,
+    "console_sha256": "a1123e7ea602416fc820604ba2fb1369f291a709fdb9ea72a2dd711e334337ac"
+  },
+  "physical_deployment": false,
+  "source_commit": "8ae92bb580fbe9bd59f97878e25163124eeaabe3",
+  "host_tests": {
+    "core": 118,
+    "application": 177,
+    "uart": 10
+  },
+  "c906_tests": [
+    "board_caps_and_signs",
+    "capture_faults_still_stop_moving_or_expired_views",
+    "first_ball_gate_replays_six_distinct_single_ball_starts",
+    "guarded_backend_aborts_and_brakes_on_failed_first_command",
+    "selected_route_and_tuning",
+    "sensor_coordinates_and_rim",
+    "stopped_camera_retries_one_read_not_one_per_buffer",
+    "ten_receipts_need_real_joints",
+    "watch_forward_wheels"
+  ],
+  "baseline": "9fe5b3e8740ded395f3ccf3ec18fb3aa1553cbbc"
+}
