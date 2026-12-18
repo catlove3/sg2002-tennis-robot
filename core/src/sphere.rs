@@ -166,6 +166,10 @@ impl SphereCamera {
         Some(cap)
     }
 
+    #[cfg(test)]
+    pub(crate) fn visible_bounds(self, xy: [f64; 2]) -> Option<Bounds> {
+        self.project(xy).map(|p| p.bounds)
+    }
     // Project individual tangent rays. If a horizontal extremum is beyond the
     // sensor, intersect the sphere with the boundary row's ray plane and take
     // the tangent to that smaller circle. This is independent of the conic

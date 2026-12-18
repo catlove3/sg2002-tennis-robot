@@ -467,6 +467,23 @@ impl<B: Backend> Driver<'_, B> {
         }
         // The four pre-feed images pay the observation budget. The final
         // pulse and its own brake wait are always charged separately.
+        let go = if self.plant.predictive_vision() {
+            // aim() solves an open-loop pulse including its coast. The board
+            // instead brakes on measured travel plus predicted coast. Send
+            // the remaining distance to the filtered mark after any turn,
+            // otherwise both stages subtract the stopping distance.
+            let at_stop = self.model.stopped_pose(self.state.pose());
+            let forward = (mark - at_stop.p).rotated(-at_stop.yaw).x - crate::GRIP;
+            let feed = self
+                .cal
+                .pulse(self.state.compensated(forward, false), false)?;
+            if feed.request <= 0 || !(0.0..=0.120).contains(&feed.settled_metres) {
+                return Err(Fault::NoJawEvidence);
+            }
+            feed
+        } else {
+            go
+        };
         let response = self.settings.response;
         let settle = response.brake_delay + (4.05 * response.brake).max(0.100);
         self.pulse(go, false, id + 1, settle)?;

@@ -20,6 +20,7 @@ struct Replay {
     predictive: bool,
     commands: Vec<Command>,
     rolling_views: usize,
+    feed_ticks: Option<i32>,
 }
 impl Replay {
     fn new(frames: Vec<Detections>) -> Self {
@@ -31,6 +32,7 @@ impl Replay {
             predictive: true,
             commands: vec![],
             rolling_views: 0,
+            feed_ticks: None,
         }
     }
 }
@@ -57,6 +59,19 @@ impl Backend for Replay {
     }
     fn command(&mut self, c: Command) -> Result<(), Fault> {
         self.commands.push(c);
+        if let (
+            Some(ticks),
+            Command::Pulse {
+                key: 8001,
+                pivot: false,
+                ..
+            },
+        ) = (self.feed_ticks.take(), c)
+        {
+            self.ticks += ticks;
+            self.now += 700_000;
+            return Ok(());
+        }
         // Stop the experiment at the first requested correction.
         Err(Fault::Actuator)
     }
@@ -213,6 +228,61 @@ fn confirm(plant: &mut Replay) -> Result<f64, Fault> {
     let cal = fixture();
     let (mut d, leg) = at_range(plant, &cal, GRIP);
     d.confirm(leg, Options::example(), leg.target)
+}
+
+#[test]
+fn cropped_camera_needs_fresh_boxes_and_measured_feed_before_grip() {
+    use crate::sphere::Policy;
+    let cal = fixture();
+    let opt = Options::example();
+    for rows in [360, 480] {
+        let mut lens = Lens::default();
+        lens.sensor.rows = rows;
+        lens.sensor.cy = f64::from(rows) / 2.;
+        let centre = Polar {
+            range: GRIP + 0.055,
+            bearing: 0.,
+        };
+        // At 360 rows the lower edge cuts above the widest section.
+        // Use the visible cap width, not the full sphere's silhouette.
+        let b = lens.sensor.visible_bounds([centre.range, 0.]).unwrap();
+        assert_eq!(b.bottom, f64::from(rows));
+        let obs = lens
+            .sensor
+            .scored_balls(&[b], Policy::Cap, &[0.78])
+            .unwrap();
+        assert_eq!(obs.points().len(), 1);
+        // 40 micrometres per tick. Readbacks cover 55, 10 and 90 mm.
+        for (ticks, expected) in [
+            (1375, Ok(0.60)),
+            (250, Err(Fault::NoJawEvidence)),
+            (2250, Err(Fault::NoJawEvidence)),
+        ] {
+            let mut r = Replay::new(vec![obs; 18]);
+            r.feed_ticks = Some(ticks);
+            let (mut d, leg) = at_range(&mut r, &cal, centre.range);
+            d.state.lens = Some(lens);
+            let profile = d.adaptive.unwrap();
+            assert!(verified::Approach::Guarded(profile)
+                .use_preview(opt, Some((lens.sensor, cal.top())))
+                .unwrap());
+            d.preview_m = profile.motion.advance_m;
+            assert_eq!(
+                d.confirm(leg, opt, leg.target),
+                expected,
+                "rows={rows} ticks={ticks}"
+            );
+            assert!(d.report.terminal_images >= 13);
+            let [Command::Pulse { key: 8001, cmd, .. }] = d.plant.commands.as_slice() else {
+                panic!("unexpected feed {:?}", d.plant.commands)
+            };
+            assert!(
+                (cmd.settled_metres - 0.055).abs() < 0.001,
+                "rows={rows} obs={:?} cmd={cmd:?}",
+                obs.points()
+            );
+        }
+    }
 }
 
 #[test]
