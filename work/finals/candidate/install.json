@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-19",
+  "board": "AKA-00 SG2002",
+  "source_commit": "b9cb20bd978120471c9ad614cc9ef6fb821c351d",
+  "package_commit": "ef63cdb",
+  "changed_file": "/usr/bin/prelim",
+  "app_sha256": "9da600bbaac08fa5af46ac761b44f6eaa5b36ff20b71abe15b592c5523a1cb6a",
+  "app_revision": 1797613437583156989,
+  "app_bytes": 1164496,
+  "previous_app_sha256": "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca",
+  "mode": "manual",
+  "trial_count": 22,
+  "model": 7,
+  "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
+  "boot_partition_unchanged": true,
+  "kernel_sha256": "aff8020caa49b4c8e7a11cab1252e0210ef4d7910f51497a057e921b9f459776",
+  "fip_sha256": "81d591e9e81e4f585553b2bea79b6135bcc5ca759a3a15d7acefc8613744de16",
+  "pairing_calibration_and_history_unchanged": true,
+  "backup": {
+    "root": "before-ten-sync-20261219-012235.ext4",
+    "root_sha256": "5db64933069f2b9face24a28e06beab70b0ec94be3f3950ab545ba1400030f7a",
+    "app": "prelim-before-ten-sync",
+    "tool": "InstallTenSync.ps1",
+    "tool_sha256": "a1b25e93f743edc27ef40f8226326502f63d2436840bdb814fbd8b1c4f680fd9",
+    "restore_test": "offline round trip"
+  },
+  "changed_4k_blocks": 290,
+  "changed_inodes": [
+    147
+  ],
+  "staged_root_sha256": "686f831e8ccc1aa0695a1fc6cf068df7c525e0efce307b29c611c751f31e939d",
+  "root_readback_bytes": 104857600,
+  "root_readback_sha256": "686f831e8ccc1aa0695a1fc6cf068df7c525e0efce307b29c611c751f31e939d",
+  "receipt": "ten-sync-20261219-012438.log",
+  "receipt_sha256": "dbcb0e8ef40586931add6c73ab8faf3a3379b8e055f6048c43cef929b7c671ab",
+  "safe_eject": true,
+  "offline_qemu": {
+    "manual_standby": true,
+    "manual_console_sha256": "fac841f23265cd66834aea56417e9b1208db58d93fa722e2ce7f4399cd64d2a2",
+    "auto_console_sha256": "befa3c2ac7f342bd3cabdbecfcef130aa682ad7de022610727ffd87e3cbeff57",
+    "virtual_trials_added": 1,
+    "auto_stopped_at": "missing /dev/cvi-tpu0"
+  },
+  "motion_requested": false,
+  "physical_boot_tested_after_install": false
+}

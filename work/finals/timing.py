@@ -15,7 +15,8 @@ from pit import CARD, Connection, require, state  # noqa: E402
 from release import version  # noqa: E402
 from boot_times import display, parse  # noqa: E402
 
-TARGET = "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca"
+# Pin the installed controller independently of future candidate builds.
+TARGET = "9da600bbaac08fa5af46ac761b44f6eaa5b36ff20b71abe15b592c5523a1cb6a"
 LOGS = CARD / "r09-trials"
 
 
@@ -25,7 +26,7 @@ def inspect(c):
     require(mode == "manual", "非待机模式，未发诊断请求")
     revision, base = version(c)
     print("已配对", mode, count, base, flush=True)
-    require(base == TARGET, "车上程序与计时版不一致")
+    require(base == TARGET, "车上程序与 12 月 19 日十球修订版不一致")
     # Desktop P maps to U on the wire. The program prints timing first, then
     # uses the existing chassis GET_STATUS and servo position queries only.
     text = c.request("U", key)
@@ -51,7 +52,7 @@ def verify_cost(c):
     before = state(c, False)
     require(before[2] == "manual", "非待机模式，未发请求")
     revision, base = version(c)
-    require(base == TARGET, "车上程序与计时版不一致")
+    require(base == TARGET, "车上程序与 12 月 19 日十球修订版不一致")
     info = c.request("S")
     m = re.search(r"(?m)^selected=([0-9a-f]{64})$", info)
     require(m and "versions=" + m[1] in info.splitlines(), "配对程序不唯一")
