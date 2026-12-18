@@ -23,6 +23,7 @@ struct Replay {
     rolling_views: usize,
     feed_ticks: Option<i32>,
     stalled_pivot: bool,
+    rim: Option<verified::Rim>,
 }
 impl Replay {
     fn new(frames: Vec<Detections>) -> Self {
@@ -37,6 +38,7 @@ impl Replay {
             rolling_views: 0,
             feed_ticks: None,
             stalled_pivot: false,
+            rim: None,
         }
     }
 }
@@ -101,7 +103,7 @@ impl Backend for Replay {
     fn inspect(&mut self, kind: Kind, key: u32) -> Result<Evidence, Fault> {
         Ok(Evidence {
             frame: self.capture(kind, key)?,
-            rim: None,
+            rim: self.rim,
         })
     }
     fn capture_in_stride(&mut self, kind: Kind, key: u32) -> Result<Frame, Fault> {
@@ -509,5 +511,45 @@ fn both_race_charts_keep_the_bend_outside_the_next_ball_and_clear_of_the_wall() 
             let closest = Point::new(local.x.clamp(0., segment.norm()), 0.);
             assert!((local - closest).norm() > 0.25);
         }
+    }
+}
+
+#[test]
+fn bin_confirmation_uses_fresh_rims_only_after_a_measured_stop() {
+    let cal = fixture();
+    let opt = Options {
+        max_frames: Options::TRACKED_FRAMES,
+        ..Options::example()
+    };
+    let valid = opt.rim_at_goal().unwrap();
+    let weak = verified::Rim {
+        area: 0.50,
+        ..valid
+    };
+    let invalid = verified::Rim {
+        area: f64::NAN,
+        ..valid
+    };
+    for (step, stop, rim, count, result) in [
+        (0, None, Some(valid), 4, Ok(0.188)),
+        (35, Some(12), Some(valid), 17, Ok(0.45)),
+        (35, None, Some(valid), 32, Err(Fault::NoRimEvidence)),
+        (0, None, None, 18, Err(Fault::NoRimEvidence)),
+        (0, None, Some(weak), 18, Err(Fault::NoRimEvidence)),
+        (35, None, Some(invalid), 1, Err(Fault::BadFrame)),
+    ] {
+        let mut r = Replay::new(vec![Detections::default(); 32]);
+        r.rim = rim;
+        let (mut d, mut leg) = at_range(
+            &mut r,
+            &cal,
+            crate::DROP + if stop.is_some() { 0.0168 } else { 0. },
+        );
+        leg.kind = Kind::Bin;
+        d.plant.step = step;
+        d.plant.stop_after = stop;
+        assert_eq!(d.confirm(leg, opt, leg.target), result);
+        assert_eq!(d.report.terminal_images, count);
+        assert!(d.plant.commands.is_empty());
     }
 }

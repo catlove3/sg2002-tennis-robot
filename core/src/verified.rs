@@ -95,6 +95,14 @@ pub struct Rim {
     /// Horizontal centre in pixels relative to the image midpoint, positive right.
     pub offset: f64,
 }
+impl Rim {
+    fn validate(self) -> Result<(), Fault> {
+        if !(0.0..=1.).contains(&self.area) || !(-440.0..=440.).contains(&self.offset) {
+            return Err(Fault::BadFrame);
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct Evidence {
     pub frame: Frame,
@@ -225,6 +233,7 @@ struct Window {
     last: Option<f64>,
     pending: Option<Polar>,
     entered_at: Option<f64>,
+    rim_lock: Option<(Rim, u8)>,
 }
 impl Window {
     fn advance(&mut self, exposure: f64) -> Result<(), Fault> {
@@ -362,9 +371,7 @@ impl Window {
             self.pending = None;
             return Ok(Decision::Wait);
         };
-        if !(0.0..=1.).contains(&rim.area) || !(-440.0..=440.).contains(&rim.offset) {
-            return Err(Fault::BadFrame);
-        }
+        rim.validate()?;
         let exposure = self.last.unwrap_or(received);
         let expected = opt.rim_at_goal()?;
         let skew = rim.offset - expected.offset;
@@ -441,9 +448,59 @@ impl Window {
         self.pending = None;
         Ok(Decision::Wait)
     }
+
+    // For a measured stop, compare the latest mask with the last approach
+    // fix propagated by the encoders. Four stable masks can replace the
+    // timed hold, but each must clear the original entry threshold.
+    fn parked_bin(
+        &mut self,
+        ev: Evidence,
+        elapsed: f64,
+        opt: Options,
+        approach: Option<Polar>,
+    ) -> Result<Decision, Fault> {
+        let ordinary = self.bin(ev, elapsed, opt)?;
+        let expected = opt.rim_at_goal()?;
+        let centred = |z: Polar| (z.range - crate::DROP).abs() <= 0.024 && z.bearing.abs() <= 0.080;
+        let Some(rim) = ev.rim.filter(|r| {
+            approach.is_some_and(centred)
+                && (r.offset - expected.offset).abs() <= 32.
+                && r.area >= (0.90 * expected.area).max(0.795)
+                && match ev.frame.detections.points() {
+                    [p] => centred(*p),
+                    [] => true,
+                    _ => false,
+                }
+        }) else {
+            self.rim_lock = None;
+            return Ok(ordinary);
+        };
+        let n = match self.rim_lock {
+            Some((last, n))
+                if (last.area - rim.area).abs() <= 0.04
+                    && (last.offset - rim.offset).abs() <= 9. =>
+            {
+                n + 1
+            }
+            _ => 1,
+        };
+        self.rim_lock = Some((rim, n));
+        self.pending = None;
+        Ok(if n >= 4 {
+            Decision::Pass
+        } else {
+            Decision::Wait
+        })
+    }
 }
 
 impl<B: Backend> Driver<'_, B> {
+    fn still_for_inspection(&self, started_still: bool) -> Result<bool, Fault> {
+        Ok(started_still
+            && self.model.measured_max()? <= 0.005
+            && self.last_travel.iter().all(|d| d.abs() < 0.001))
+    }
+
     fn feed(&mut self, gate: &Window, stage: u32) -> Result<(), Fault> {
         // Average in chassis coordinates. Orthogonal offsets do not commute
         // with averaging bearing angles, especially with a displaced camera.
@@ -559,13 +616,14 @@ impl<B: Backend> Driver<'_, B> {
         let mut stationary_lock = None::<(f64, f64, f64, u8)>;
         let tracked_view = self.plant.predictive_vision();
         let filtered = leg.kind == Kind::Ball && tracked_view;
+        let tracked_bin = leg.kind == Kind::Bin && tracked_view;
         let mut limit = if tracked_view {
             opt.max_frames.min(Options::STATIONARY_FRAMES)
         } else {
             opt.max_frames
         };
         for j in 0..opt.max_frames {
-            if j >= limit || (filtered && total >= 4.0) {
+            if j >= limit || (tracked_view && total >= 4.0) {
                 break;
             }
             let key = 60000 + leg.stage() as u32 * 50 + u32::from(j);
@@ -593,8 +651,21 @@ impl<B: Backend> Driver<'_, B> {
                     GraspView::Measured(fix) => Some(fix),
                 }
             } else {
+                if tracked_bin {
+                    grasp::serial_lead(ev.frame.before, ev.frame.after, obs.wait)?;
+                }
                 let delta = self.model.hold(obs.wait);
                 self.integrate(delta)?;
+                if tracked_bin && !self.still_for_inspection(stationary)? {
+                    // A moving mask can be centred while the car is still turning.
+                    // Start a fresh sequence after the last measured displacement.
+                    if let Some(rim) = ev.rim {
+                        rim.validate()?;
+                    }
+                    gate.reset_hits();
+                    limit = (limit + 1).min(opt.max_frames);
+                    continue;
+                }
                 None
             };
             // Optional overlap of servo travel with the tail of a commanded
@@ -669,6 +740,12 @@ impl<B: Backend> Driver<'_, B> {
             let action = match leg.kind {
                 Kind::Ball if filtered => gate.filtered_jaw(jaw, exposure, opt, ahead),
                 Kind::Ball => gate.jaw(ev, exposure, opt, ahead),
+                Kind::Bin if tracked_bin => gate.parked_bin(
+                    ev,
+                    elapsed,
+                    opt,
+                    (self.reliable_views > 0).then(|| self.state.pose().predict(anchor)),
+                )?,
                 Kind::Bin => gate.bin(ev, elapsed, opt)?,
             };
             if reacquire && tries == 0 && stationary {
@@ -855,7 +932,7 @@ impl<B: Backend> Driver<'_, B> {
                     if matches!(action, Decision::Wait)
                         && correction.is_none()
                         && tries < opt.trim_limit
-                        && opt.max_frames - j > 4
+                        && limit - j > 4
                         && total < 4.0
                         && loss.retry(elapsed, predicted)
                     {
@@ -882,9 +959,8 @@ impl<B: Backend> Driver<'_, B> {
             match correction.map(Decision::Adjust).unwrap_or(action) {
                 Decision::Wait => (),
                 Decision::Pass => {
-                    if self.adaptive.is_some() && !filtered {
-                        // Only the tracked ball path proves a wheel stop on
-                        // every image. Keep the timed check on the other paths.
+                    if self.adaptive.is_some() && !tracked_view {
+                        // Keep the timed check without a measured stop on every image.
                         let hold = if leg.kind == Kind::Bin { 0.45 } else { 0.60 };
                         if elapsed + 1e-9 < hold {
                             if total >= 4.0 {
@@ -913,8 +989,8 @@ impl<B: Backend> Driver<'_, B> {
                 }
                 Decision::Adjust(z) => {
                     if tries >= opt.trim_limit
-                        || (!filtered && elapsed < 0.390)
-                        || opt.max_frames - j <= 4
+                        || (!tracked_view && elapsed < 0.390)
+                        || limit - j <= 4
                     {
                         continue;
                     }
