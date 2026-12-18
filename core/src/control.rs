@@ -904,7 +904,11 @@ impl<B: Backend> Driver<'_, B> {
             leg.nominal.yaw = (leg.target - p).arg();
             leg.nominal.p = leg.target - Point::polar(leg.stand(), leg.nominal.yaw);
         }
-        if self.guarded && stage == 0 && !leg.via && !self.plant.sprint() {
+        // The ten-ball board can use the turn planner without any of the
+        // sprint arm overlap, rolling reacquisition or early pickup paths.
+        let planned = self.plant.sprint()
+            || (self.guarded && self.plant.predictive_vision() && self.state.world.capacity() > 1);
+        if self.guarded && stage == 0 && !leg.via && !planned {
             let cmd = self
                 .cal
                 .pulse(self.state.compensated(0.030, false), false)?;
@@ -961,7 +965,7 @@ impl<B: Backend> Driver<'_, B> {
         let second = second
             + s.shutter_shift
             + s.car_delay * (self.state.frame_time() - 0.060) * self.cal.top();
-        let look = if self.plant.sprint() {
+        let look = if planned {
             crate::preview::Look::new(
                 &self.state,
                 leg,
@@ -978,11 +982,8 @@ impl<B: Backend> Driver<'_, B> {
             Some(pred) if s.schedule > 0. => pred.first(first, second, s.schedule),
             _ => first,
         };
-        if self.plant.sprint() {
-            let near = leg.kind == Kind::Bin
-                && !leg.via
-                && self.state.pose().predict(leg.target).range <= 0.85;
-            self.plant.tight_turn(near || self.plant.sprint())?;
+        if planned {
+            self.plant.tight_turn(true)?;
         }
         let mapped = if s.tracked || self.plant.predictive_vision() {
             self.state.aim(leg)
@@ -1039,7 +1040,7 @@ impl<B: Backend> Driver<'_, B> {
             } else {
                 hint
             }
-        } else if self.plant.sprint() && !leg.via && stage > 0 && self.counted.is_some() {
+        } else if planned && !leg.via && stage > 0 && self.counted.is_some() {
             crate::arcs::turn_mark(self.state.pose(), original, first, leg.kind == Kind::Bin)
         } else {
             original
@@ -1058,17 +1059,15 @@ impl<B: Backend> Driver<'_, B> {
         } else {
             turn
         };
-        let wait = if self.plant.sprint()
-            && !leg.via
-            && self.state.pose().predict(leg.target).range > first + 0.25
-        {
-            0.018
-        } else if self.tracked && !leg.via {
-            0.045
-        } else {
-            PIVOT_WAIT
-        };
-        let wait = if self.plant.sprint() && !leg.via {
+        let wait =
+            if planned && !leg.via && self.state.pose().predict(leg.target).range > first + 0.25 {
+                0.018
+            } else if self.tracked && !leg.via {
+                0.045
+            } else {
+                PIVOT_WAIT
+            };
+        let wait = if planned && !leg.via {
             let short = self.state.pose().predict(leg.target).range < 0.68;
             if crate::coast::long(self.settings.response.brake > 0.15) {
                 if short {
@@ -1086,7 +1085,7 @@ impl<B: Backend> Driver<'_, B> {
         };
         // Extra settling is based on the public route and calibrated inertia class.
         let mut wait = wait;
-        if self.plant.sprint() && !leg.via {
+        if planned && !leg.via {
             if self.report.completed_actions > 0
                 && leg.kind == Kind::Ball
                 && self.state.pose().predict(leg.target).range < 0.82
@@ -1101,7 +1100,7 @@ impl<B: Backend> Driver<'_, B> {
                 };
             }
         }
-        let wait = if self.plant.sprint() {
+        let wait = if planned {
             self.state.wait(
                 leg,
                 offset,
@@ -1119,12 +1118,13 @@ impl<B: Backend> Driver<'_, B> {
             pred.settle(wait, turn, self.state.bias()[1], first, s)
         });
         let wait = crate::coast::wait(wait);
-        let extend_early = look.is_some_and(|p| {
-            s.extend > 0.
-                && leg.kind == Kind::Bin
-                && self.plant.arm_feedback()
-                && p.range - leg.stand() < s.extend * p.top
-        });
+        let extend_early = self.plant.sprint()
+            && look.is_some_and(|p| {
+                s.extend > 0.
+                    && leg.kind == Kind::Bin
+                    && self.plant.arm_feedback()
+                    && p.range - leg.stand() < s.extend * p.top
+            });
         let mut deploy_at = None;
         if extend_early {
             self.plant.deploy()?;
@@ -1283,7 +1283,7 @@ impl<B: Backend> Driver<'_, B> {
                     }
                     _ => (turn_limit, 0.074),
                 };
-                let realign = if s.aim_realign > 0. && self.plant.sprint() && self.tracked {
+                let realign = if s.aim_realign > 0. && planned && self.tracked {
                     let z = self.model.stopped_pose(self.state.pose()).predict(goal);
                     let room = (z.range - stop_target).max(0.);
                     let authority = (room / self.cal.track() * (52. / 39.)).min(0.55);

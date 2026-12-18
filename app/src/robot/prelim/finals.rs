@@ -238,6 +238,7 @@ struct Board<'a> {
     history: Vec<Snapshot>,
     discard: bool,
     braked: bool,
+    hold_pivot: bool,
     brake_latched: bool,
     target: Option<(f64, f64, f64)>,
     holding: bool,
@@ -264,6 +265,23 @@ impl Board<'_> {
             .wait(duration(seconds)?.div_ceil(1000))
             .map_err(transport)?;
         motion_ok(self.car)
+    }
+    // Refresh a successful brake only during the existing pivot settle wait.
+    // The motor API checks both replies. A failed command is never retried.
+    fn settle_pivot(&mut self, seconds: f64) -> Result<()> {
+        let start = Instant::now();
+        let end = duration(seconds)?;
+        let mut next = 10_000;
+        while next < end.min(600_000) {
+            until(start, next);
+            if us(start) >= end.min(600_000) {
+                break;
+            }
+            motion_ok(self.car)?;
+            self.brake()?;
+            next = us(start) + 10_000;
+        }
+        self.wait(end.saturating_sub(us(start)) as f64 * 1e-6)
     }
     fn regulate(&mut self, segment: Segment, seconds: f64, mut levels: [i16; 2]) -> Result<()> {
         let start = self.car.start;
@@ -760,6 +778,10 @@ impl Backend for Board<'_> {
     fn predictive_vision(&self) -> bool {
         true
     }
+    fn tight_turn(&mut self, enabled: bool) -> Result<()> {
+        self.hold_pivot = enabled;
+        Ok(())
+    }
     fn encoder_config(&self) -> Option<EncoderConfig> {
         Some(self.p.counts)
     }
@@ -804,6 +826,9 @@ impl Backend for Board<'_> {
                     cmd.seconds,
                     [if pivot { -level } else { level }, level],
                 )?;
+                if pivot && self.hold_pivot && self.braked {
+                    return self.settle_pivot(wait);
+                }
                 self.wait(wait)
             }
             Command::Cruise { cmd, .. } => {
@@ -940,6 +965,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         history: Vec::new(),
         discard: true,
         braked: false,
+        hold_pivot: false,
         brake_latched: false,
         target: None,
         holding: false,
@@ -1208,6 +1234,12 @@ mod tests {
     fn selected_route_and_tuning() {
         let (t, c) = config();
         preflight(t, c).unwrap();
+        let p = Profile::new(t, c, 360).unwrap();
+        assert_eq!(p.opt.max_frames, Options::TRACKED_FRAMES);
+        let Approach::Guarded(profile) = p.approach else {
+            panic!()
+        };
+        assert_eq!(profile.motion.advance_m, 0.070);
         let r = course().unwrap();
         let mut visited = [false; 10];
         let mut drops = [0; 2];
