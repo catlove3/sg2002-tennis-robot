@@ -759,20 +759,29 @@ fn execute<B: Backend>(backend: &mut B, course: &Course, p: &Profile) -> Result<
     Ok(())
 }
 
+// The start gate requires one accepted ball in at most two images. An
+// additional image after a hit cannot improve that decision.
+fn check_start(
+    sensor: SphereCamera,
+    mut next: impl FnMut() -> io::Result<Image>,
+) -> io::Result<()> {
+    for _ in 0..2 {
+        let (detections, _) = observe(sensor, Kind::Ball, &next()?).map_err(err)?;
+        if !detections.points().is_empty() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("ten has no starting ball in view"))
+}
+
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     let route = course().map_err(err)?;
     println!("TEN_START field={FIELD} rule={RULE:?} chart={CHART} balls=10");
     let mut vision = Vision::open(t, start)?;
     let p = Profile::new(t, cfg, vision.camera.info().height).map_err(err)?;
-    // The first two stationary images precede all actuator access. Do not
-    // launch into an empty scene, even though the map supplies a first pose.
-    let mut seen = false;
-    for _ in 0..2 {
-        let img = vision.next(false, false, || Err(io::Error::other("camera preflight")))?;
-        let (detections, _) = observe(p.sensor, Kind::Ball, &img).map_err(err)?;
-        seen |= !detections.points().is_empty();
-    }
-    ensure(seen, "ten has no starting ball in view")?;
+    check_start(p.sensor, || {
+        vision.next(false, false, || Err(io::Error::other("camera preflight")))
+    })?;
     let mut car = Car::open(t, cfg, start, true)?;
     let mut board = Board {
         car: &mut car,
@@ -818,6 +827,59 @@ mod tests {
         cfg.motor.speed_scale = 50;
         cfg.motor.ppr = 4680;
         (t, cfg)
+    }
+    #[test]
+    fn first_ball_gate_replays_six_distinct_single_ball_starts() {
+        // First logged 640x360 box and score in each distinct R09 race.
+        // Each of these rows had exactly one post-NMS detection.
+        let (t, c) = config();
+        let sensor = Profile::new(t, c, 360).unwrap().sensor;
+        let frame = |[x, y, w, h, score]: [f32; 5]| Image {
+            w: 640,
+            h: 360,
+            begin: 10,
+            stamp: 20,
+            timing: Default::default(),
+            red_us: 0,
+            red: None,
+            boxes: vec![Detection {
+                bbox: crate::detector::Box2d { x, y, w, h },
+                score,
+                ..Default::default()
+            }],
+        };
+        let starts = [
+            [148.1, 186.2, 39.0, 41.6, 0.756],
+            [309.0, 188.8, 37.1, 39.1, 0.707],
+            [311.2, 190.0, 39.1, 39.0, 0.707],
+            [315.0, 188.8, 39.1, 37.8, 0.707],
+            [331.9, 190.0, 39.1, 37.7, 0.707],
+            [270.3, 191.6, 39.7, 37.1, 0.666],
+        ];
+        for row in starts {
+            let mut images = std::iter::once(frame(row));
+            check_start(sensor, || {
+                Ok(images.next().expect("redundant second frame"))
+            })
+            .unwrap();
+        }
+        for hits in [[false, true], [false, false]] {
+            let mut n = 0;
+            let result = check_start(sensor, || {
+                let mut img = frame(starts[0]);
+                if !hits[n] {
+                    img.boxes.clear();
+                }
+                n += 1;
+                Ok(img)
+            });
+            assert_eq!(n, 2);
+            assert_eq!(result.is_ok(), hits[1]);
+        }
+        assert!(check_start(sensor, || Err(io::Error::other("camera offline"))).is_err());
+        let mut invalid = starts[0];
+        invalid[2] = f32::NAN;
+        assert!(check_start(sensor, || Ok(frame(invalid))).is_err());
     }
     #[test]
     fn selected_route_and_tuning() {
