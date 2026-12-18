@@ -1,0 +1,17 @@
+{
+  "fsbl": "1925a4ccc70c54d7bf999f944a54088f5d3a5bff",
+  "original": "67f3e4c27cb06fbd16247051303cbb5cc1c6f7d22589b7c49d82657378a17971",
+  "candidate": "81d591e9e81e4f585553b2bea79b6135bcc5ca759a3a15d7acefc8613744de16",
+  "bytes": 395264,
+  "original_payload": "ae8f842d2a1b7e9fa8bf7c2dfb0312b4031458c4e65d626ccd121a412ff0f9bf",
+  "new_payload": "077275f7e7f4070db19233e151e75e66e2d35cca44d819c789ed5cee17ed6d98",
+  "payload_bytes": 496739,
+  "changed_offsets": [
+    306213
+  ],
+  "before": "bootdelay=1",
+  "after": "bootdelay=0",
+  "crc_verified": true,
+  "fsbl_roundtrip": true,
+  "inverse_byte_exact": true
+}

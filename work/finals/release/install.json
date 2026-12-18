@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-18",
+  "user_entry": "R",
+  "mode": "manual",
+  "controller": "ten",
+  "field": 1,
+  "rule": "Split",
+  "chart": "15109.csv",
+  "board": "AKA-00 SG2002",
+  "test_passed": {
+    "ten": 118,
+    "application": 171,
+    "uart": 10
+  },
+  "program_sha256": "9b610a7c0dc4e5cf90631e2a0c6d981333d60375a7e784db4c7aed0657fe59b5",
+  "backup_sha256": "42d8714185764993dbbcc9159ad933d92d6e2d96c780cf3264c9502da2a328e3",
+  "stored_as": "prelim-before-ten",
+  "changed_4k_blocks": 283,
+  "verified_linux_bytes": 104857600,
+  "verified_linux_sha256": "d71a8dabe6a8b08215a35fdb83cb6227f62815db1dea15b97627968112da2474",
+  "kernel_sha256": "69fc18164ce8c250e54a982ebd3ae6e430be8d5b6d510203e85920aa897be67c",
+  "fat_unchanged": true,
+  "receipt_sha256": "0acb267b54e7c32425dfb94b602411947f5237d3f54deb78f1e7f8c2dd121ed6",
+  "windows_safe_eject": true,
+  "verified_on_robot": null
+}

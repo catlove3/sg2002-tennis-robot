@@ -1,0 +1,223 @@
+--- a/src/usb/host/enumerate.rs
++++ b/src/usb/host/enumerate.rs
+@@ -3,6 +3,14 @@
+ use crate::usb::error::{UsbError, UsbResult};
+ use crate::usb::host::dwc2;
+ use crate::usb::host::topology::{self, TopologyScanExtras};
++
++/// Optional board clock for long waits during enumeration only. Never used for
++/// packet deadlines or isochronous transfers. The caller owns the controller.
++#[derive(Clone, Copy)]
++pub struct EnumerationTiming {
++    pub wait_connected: fn() -> UsbResult<()>,
++    pub delay_ms: fn(u32),
++}
+ 
+ /// 复位 DWC2、上电根端口，**递归枚举** USB 拓扑（含 QEMU 虚拟 Hub），并打印各设备。
+ ///
+@@ -23,8 +31,17 @@
+ /// # 返回值
+ /// - [`TopologyScanExtras`]：枚举过程中发现的 UVC / MSC 等设备线索（可能为 `None`）。
+ pub fn enumerate_topology_only() -> UsbResult<TopologyScanExtras> {
++    enumerate_with_timing(None)
++}
++
++pub(crate) fn enumerate_with_timing(timing: Option<EnumerationTiming>) -> UsbResult<TopologyScanExtras> {
+     dwc2::dwc2_host_init()?;
+-    check_root_device_connected()?;
++    if let Some(t) = timing {
++        (t.wait_connected)()?;
++    } else {
++        check_root_device_connected()?;
++    }
++    let delay = timing.map(|t| t.delay_ms);
+     let hprt0 = unsafe { dwc2::dwc2_hprt0_read() };
+     log::debug!("USB-DBG pre-reset HPRT0={:#010x} CONNSTS={} ENABLE={} SPD={} (0=HS 1=FS 2=LS)",
+         hprt0,
+@@ -32,7 +49,7 @@
+         (hprt0 >> 2) & 1,
+         dwc2::hprt_speed_bits(hprt0),);
+     dwc2::debug_dump_root_port_hw("pre-reset");
+-    dwc2::dwc2_host_root_bus_reset_pulse()?;
++    dwc2::controller::reset_with_delay(delay)?;
+     let hprt = unsafe { dwc2::dwc2_hprt0_read() };
+     log::debug!("USB-DBG post-reset HPRT0={:#010x} CONNSTS={} ENABLE={} SPD={} (0=HS 1=FS 2=LS)",
+         hprt,
+@@ -40,7 +57,7 @@
+         (hprt >> 2) & 1,
+         dwc2::hprt_speed_bits(hprt),);
+     dwc2::debug_dump_root_port_hw("post-reset");
+-    topology::enumerate_bus_print_tree_only()
++    topology::scan_with_delay(delay)
+ }
+ 
+ /// 轮询 `HPRT0.CONNSTS`，直到根口报告已连接设备或超时。
+--- a/src/usb/host/dwc2/controller.rs
++++ b/src/usb/host/dwc2/controller.rs
+@@ -271,7 +271,7 @@
+     r.hprt0.set(w);
+ }
+ 
+-fn port_reset_pulse() {
++fn port_reset_pulse(delay: Option<fn(u32)>) {
+     let r = regs();
+     // USB 2.0 spec TDRSTR (root hub reset) min = 50ms（实测 cv182x 的 PHY chirp K/J
+     // 必须在 PRTRST 期间完成，不够长 chirp 不会发生，HPRT0.SPD 只能停在 FS）。
+@@ -283,12 +283,12 @@
+     }
+     let base = hprt0_rmw_safe() | (1 << 12); // 保留 PWR
+     r.hprt0.set(base | (1 << 8)); // 拉 PRTRST
+-    spin_delay(15_000_000); // ~PRTRST 60ms+
++    delay.map_or_else(|| spin_delay(15_000_000), |wait| wait(60));
+     let base2 = hprt0_rmw_safe() | (1 << 12);
+     r.hprt0.set(base2 & !(1 << 8)); // 解 PRTRST
+     // TRSTRCY：reset 解除到首次 SETUP 之间 ≥10ms，慢 U 盘需 50–100ms 让 PHY 完成
+     // chirp K-J-K-J + 内部 controller 启动。这里给 ~80ms 保守余量。
+-    spin_delay(20_000_000);
++    delay.map_or_else(|| spin_delay(20_000_000), |wait| wait(80));
+ }
+ 
+ /// 读取 `HPRT0[11:10]` **LNSTS**（线路状态）。
+@@ -304,6 +304,10 @@
+ ///
+ /// 会先对 `CONNDET` 做写 1 清除（若置位），再拉 `PRTRST`。
+ pub fn dwc2_host_root_bus_reset_pulse() -> UsbResult<()> {
++    reset_with_delay(None)
++}
++
++pub(crate) fn reset_with_delay(delay: Option<fn(u32)>) -> UsbResult<()> {
+     if base() == 0 {
+         return Err(UsbError::Hardware("DWC2 base not set (call set_dwc2_base_virt)"));
+     }
+@@ -313,7 +317,7 @@
+         // 写 1 清 CONNDET，避免触碰 ENA/ENACHG/OVRCURCHG 等其它 W1C 位
+         r.hprt0.set((cur & !HPRT0_W1C_MASK) | (1 << 1));
+     }
+-    port_reset_pulse();
++    port_reset_pulse(delay);
+     Ok(())
+ }
+ 
+--- a/src/usb/host/topology.rs
++++ b/src/usb/host/topology.rs
+@@ -316,6 +316,7 @@
+     parent_hub: u8,
+     port_on_hub: u8,
+     st: &mut ScanState,
++    delay: Option<fn(u32)>,
+ ) -> UsbResult<()> {
+     let (vid, pid, ep0_mps, dev_class) = dwc2_ep0::get_device_vid_pid_default_addr()?;
+ 
+@@ -342,7 +343,7 @@
+     if is_hub_device(dev_class, vid, pid) {
+         let hub_addr = st.take_addr()?;
+         dwc2_ep0::set_usb_address(hub_addr, ep0_mps)?;
+-        dwc2_ep0::usb_post_set_address_delay();
++        delay.map_or_else(dwc2_ep0::usb_post_set_address_delay, |wait| wait(80));
+         dwc2_ep0::set_configuration(u32::from(hub_addr), 1, ep0_mps)?;
+ 
+         topo_log!(depth, "[USB]   -> Hub enumerated addr={} ep0_mps={}",
+@@ -367,7 +368,7 @@
+             }
+         }
+         // ② 等 PwrOn2PwrGood + 100ms 让下游设备 VBUS 稳定 + 自检
+-        spin_delay_ms(pwr_good_ms.saturating_add(100));
++        delay.unwrap_or(spin_delay_ms)(pwr_good_ms.saturating_add(100));
+ 
+         for port in 1..=nports {
+             let status = match hub_port_status_w0(u32::from(hub_addr), u16::from(port), ep0_mps) {
+@@ -412,7 +413,7 @@
+                 continue;
+             }
+             // USB 2.0 §7.1.7.5：TDRSTR ≥ 50ms；hub 完成 reset 后会自动置 C_PORT_RESET。
+-            dwc2_ep0::usb_post_hub_port_reset_delay();
++            delay.map_or_else(dwc2_ep0::usb_post_hub_port_reset_delay, |wait| wait(120));
+ 
+             // ④ 读端口状态：必须 PORT_ENABLE=1，否则 reset 失败
+             let after = match hub_port_status_w0(u32::from(hub_addr), u16::from(port), ep0_mps) {
+@@ -459,7 +460,7 @@
+                 continue;
+             }
+ 
+-            visit_default_depth(depth.saturating_add(1), hub_addr, port, st)?;
++            visit_default_depth(depth.saturating_add(1), hub_addr, port, st, delay)?;
+         }
+         return Ok(());
+     }
+@@ -467,7 +468,7 @@
+     // 普通功能设备
+     let fn_addr = st.take_addr()?;
+     dwc2_ep0::set_usb_address(fn_addr, ep0_mps)?;
+-    dwc2_ep0::usb_post_set_address_delay();
++    delay.map_or_else(dwc2_ep0::usb_post_set_address_delay, |wait| wait(80));
+     dwc2_ep0::set_configuration(u32::from(fn_addr), 1, ep0_mps)?;
+ 
+     let iface_class = first_interface_class(u32::from(fn_addr), ep0_mps).unwrap_or(0);
+@@ -525,7 +526,7 @@
+     log::info!("[USB] topology: recursive hub scan (QEMU may insert virtual usb-hub on single root port)");
+ 
+     let mut st = ScanState::new();
+-    let visit = visit_default_depth(0, 0, 0, &mut st);
++    let visit = visit_default_depth(0, 0, 0, &mut st, None);
+     log::info!("[USB] topology: scan finished.");
+     visit?;
+     if !st.have_msc {
+@@ -539,10 +540,14 @@
+ /// # 返回值
+ /// [`TopologyScanExtras`]：发现的 UVC / MSC 等候选（字段可能仍为 `None`）。
+ pub fn enumerate_bus_print_tree_only() -> UsbResult<TopologyScanExtras> {
++    scan_with_delay(None)
++}
++
++pub(crate) fn scan_with_delay(delay: Option<fn(u32)>) -> UsbResult<TopologyScanExtras> {
+     log::info!("[USB] topology: recursive hub scan (QEMU may insert virtual usb-hub on single root port)");
+ 
+     let mut st = ScanState::new();
+-    let visit = visit_default_depth(0, 0, 0, &mut st);
++    let visit = visit_default_depth(0, 0, 0, &mut st, delay);
+     log::info!("[USB] topology: scan finished.");
+     visit?;
+     Ok(st.extras)
+--- a/src/usb/class/uvc_session.rs
++++ b/src/usb/class/uvc_session.rs
+@@ -13,6 +13,7 @@
+ use crate::usb::error::{UsbError, UsbResult};
+ use crate::usb::host::{self, dwc2};
+ use crate::usb::host::UvcEnumerated;
++use crate::usb::host::enumerate::EnumerationTiming;
+ 
+ /// 抓帧失败时给上层的恢复指引。
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -75,7 +76,12 @@
+     /// - `Ok(session)`：流已就绪，可立即 `capture_recovering`。
+     /// - `Err(...)`：拓扑扫描未发现 UVC 设备 / 协商失败（外层可延时后重试 `open`）。
+     pub fn open(tune: &UvcImageTuning) -> UsbResult<Self> {
+-        let extras = enumerate_topology_retry()?;
++        Self::open_with_timing(tune, None)
++    }
++
++    /// Same device and recovery policy as open, with an optional sleeping host clock.
++    pub fn open_with_timing(tune: &UvcImageTuning, timing: Option<EnumerationTiming>) -> UsbResult<Self> {
++        let extras = enumerate_topology_retry(timing)?;
+         let cam: UvcEnumerated = extras.uvc.ok_or(UsbError::Hardware("no UVC device on bus"))?;
+         log::info!(
+             "UVC-session: open addr={} VID={:04x} PID={:04x} ep0_mps={}",
+@@ -209,13 +215,14 @@
+ }
+ 
+ /// 拓扑扫描（含重试），对齐 arceos `usb_camera::init` 的 4 次重试逻辑。
+-fn enumerate_topology_retry() -> UsbResult<host::TopologyScanExtras> {
++fn enumerate_topology_retry(timing: Option<EnumerationTiming>) -> UsbResult<host::TopologyScanExtras> {
+     let mut last_err: Option<UsbError> = None;
+     for attempt in 0..4u32 {
+         if attempt > 0 {
+-            spin_delay_ms(attempt.saturating_mul(1_500));
+-        }
+-        match host::enumerate_topology_only() {
++            let wait = timing.map_or(spin_delay_ms as fn(u32), |t| t.delay_ms);
++            wait(attempt.saturating_mul(1_500));
++        }
++        match host::enumerate::enumerate_with_timing(timing) {
+             Ok(ex) => return Ok(ex),
+             Err(e) => {
+                 log::warn!("UVC-session: enumerate attempt {} failed: {:?}", attempt + 1, e);

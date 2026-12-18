@@ -1,0 +1,333 @@
+--- a/components/rsext4/Cargo.toml
++++ b/components/rsext4/Cargo.toml
+@@ -18,5 +18,6 @@
+ ax-kspin = { workspace = true }
+ 
+ [features]
++noatime = []
+ default = ["USE_MULTILEVEL_CACHE"]
+ USE_MULTILEVEL_CACHE = [] #启用多级缓存
+--- a/components/rsext4/src/metadata/apply.rs
++++ b/components/rsext4/src/metadata/apply.rs
+@@ -118,6 +118,11 @@
+         device: &mut Jbd2Dev<B>,
+         inode_num: InodeNumber,
+     ) -> Ext4Result<()> {
++        // Read-mostly SD deployments may opt out of access-time updates.
++        // Explicit utimens, writes and directory changes keep their timestamps.
++        if cfg!(feature = "noatime") {
++            return Ok(());
++        }
+         let inode = self.get_inode_by_num(device, inode_num)?;
+         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
+             return Ok(());
+--- a/os/arceos/modules/axfs-ng/Cargo.toml
++++ b/os/arceos/modules/axfs-ng/Cargo.toml
+@@ -10,6 +10,7 @@
+ [features]
+ fat = ["dep:fatfs"]
+ ext4 = ["dep:rsext4"]
++ext4-noatime = ["ext4", "rsext4/noatime"]
+ vfs = []
+ lockdep = ["axfs-ng-vfs/lockdep"]
+ 
+--- a/os/StarryOS/configs/board/aka-00-sg2002.toml
++++ b/os/StarryOS/configs/board/aka-00-sg2002.toml
+@@ -1,8 +1,10 @@
+ features = [
++  "starry-kernel/ext4-noatime",
+   "starry-kernel/sg2002",
++  "ax-runtime/aic8800-wifi",
+   "axplat-dyn/thead-mae",
+   "ax-driver/cvsd",
+   "ax-driver/serial",
+ ]
+-log = "Info"
++log = "Warn"
+ target = "riscv64gc-unknown-none-elf"
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -17,6 +17,7 @@
+ default = ["dynamic_debug"]
+ dev-log = []
+ ext4 = ["ax-fs-ng/ext4"]
++ext4-noatime = ["ext4", "ax-fs-ng/ext4-noatime"]
+ input = ["dep:ax-input", "ax-runtime/input"]
+ ipi = ["ax-runtime/ipi"]
+ memtrack = ["axbacktrace/alloc", "ax-alloc/tracking"]
+--- a/os/StarryOS/kernel/linker.ld
++++ b/os/StarryOS/kernel/linker.ld
+@@ -30,7 +30,7 @@
+ 
+     .kallsyms : ALIGN(4K) {
+         __kallsyms_start = .;
+-        . += 8M; /* reserve space for kallsyms, can be recycled */
++        . += 2M; /* C906 release. axbuild rejects oversized symbol tables. */
+         __kallsyms_end = .;
+     }
+ }
+--- a/os/StarryOS/kernel/src/mm/aspace/backend/cow.rs
++++ b/os/StarryOS/kernel/src/mm/aspace/backend/cow.rs
+@@ -514,8 +514,16 @@
+         pt: &mut PageTableCursor,
+     ) -> AxResult<(usize, Option<PopulateCallback>)> {
+         let mut pages = 0;
+-        // Batch consecutive not-mapped FILE-backed pages into one readahead read.
+-        let addrs: alloc::vec::Vec<VirtAddr> = pages_in(range, self.size)?.collect();
++        // Ordinary single-page faults need neither an address vector nor
++        // a temporary readahead buffer. Keep the original range validation.
++        let pages_iter = pages_in(range, self.size)?;
++        let batch;
++        let addrs = if range.size() == self.size as usize {
++            slice::from_ref(&range.start)
++        } else {
++            batch = pages_iter.collect::<alloc::vec::Vec<_>>();
++            batch.as_slice()
++        };
+         let mut i = 0;
+         while i < addrs.len() {
+             let addr = addrs[i];
+@@ -533,8 +541,9 @@
+                     i += 1;
+                 }
+                 Err(PagingError::NotMapped) => {
+-                    if self.file.is_some() {
++                    if self.file.is_some() && addrs.len() > 1 {
+                         let run_start = i;
++                        i += 1;
+                         while i < addrs.len()
+                             && matches!(pt.query(addrs[i]), Err(PagingError::NotMapped))
+                         {
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -157,6 +157,7 @@
+     uspace: &mut AddrSpace,
+     base: usize,
+     entry: &'a ElfCacheEntry,
++    has_interpreter: bool,
+ ) -> AxResult<ELFParser<'a>> {
+     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
+     let cache = entry.borrow_cache();
+@@ -234,7 +235,24 @@
+     if elf_parser.headers().header.pt1.class() == xmas_elf::header::Class::SixtyFour {
+         let is_pie = elf_parser.headers().header.pt2.type_().as_type()
+             == xmas_elf::header::Type::SharedObject;
+-        if is_pie {
++        // A resolved PT_INTERP relocates its main PIE. Keep the original
++        // segment bounds check, but let untouched pages stay demand-paged.
++        if is_pie && has_interpreter {
++            if let Some(dynamic) = elf_parser
++                .headers()
++                .ph
++                .iter()
++                .find(|p| p.get_type() == Ok(xmas_elf::program::Type::Dynamic))
++            {
++                let end = dynamic
++                    .offset
++                    .checked_add(dynamic.file_size)
++                    .ok_or(AxError::InvalidData)?;
++                if end > cache.len() {
++                    return Err(AxError::InvalidData);
++                }
++            }
++        } else if is_pie {
+             #[cfg(target_arch = "riscv64")]
+             {
+                 // Populate PT_LOAD segments so relocation writes can access pages
+@@ -594,7 +612,7 @@
+             (entry, None)
+         };
+ 
+-        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf)?;
++        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_some())?;
+         let ldso = if ldso.is_some() {
+             let max_end = uspace
+                 .areas()
+@@ -602,7 +620,7 @@
+                 .max()
+                 .unwrap_or(crate::config::USER_SPACE_BASE);
+             let interp_base = (max_end + 0x100000 - 1) & !(0x100000 - 1);
+-            ldso.map(|elf| map_elf(uspace, interp_base, elf))
++            ldso.map(|elf| map_elf(uspace, interp_base, elf, false))
+                 .transpose()?
+         } else {
+             None
+--- a/os/StarryOS/kernel/src/pseudofs/mod.rs
++++ b/os/StarryOS/kernel/src/pseudofs/mod.rs
+@@ -98,6 +98,8 @@
+     mount_at(&fs, "/tmp", tmp_fs)?;
+     TMP_TMPFS.init_once(tmp_handle);
+ 
++    // PID files and udev state are volatile, including after a hard power cycle.
++    mount_at(&fs, "/run", MemoryFs::new())?;
+     mount_at(&fs, "/proc", proc::new_procfs())?;
+ 
+     mount_at(&fs, "/sys", sysfs::new_sysfs())?;
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -50,6 +50,23 @@
+ const PROCFS_INIT_PID: Pid = 1;
+ 
+ pub static KALLSYMS: LazyInit<KallsymsMapped<'static>> = LazyInit::new();
++
++/// Keep the packed map available to kprobes at boot. Only a proc reader
++/// needs the much larger text representation. Share one immutable snapshot.
++struct SymbolListing(ax_sync::Mutex<Option<String>>);
++
++impl DirectRwFsFileOps for SymbolListing {
++    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
++        let mut cache = self.0.lock();
++        let text = cache.get_or_insert_with(|| KALLSYMS.dump_all_symbols());
++        let Some(rest) = text.as_bytes().get(offset as usize..) else {
++            return Ok(0);
++        };
++        let len = rest.len().min(buf.len());
++        buf[..len].copy_from_slice(&rest[..len]);
++        Ok(len)
++    }
++}
+ 
+ fn read_kallsyms() -> KallsymsMapped<'static> {
+     unsafe extern "C" {
+@@ -410,6 +427,14 @@
+     )
+ }
+ 
++fn root_atime(fstype: &str) -> &'static str {
++    if cfg!(feature = "ext4-noatime") && fstype == "ext4" {
++        "noatime"
++    } else {
++        "relatime"
++    }
++}
++
+ fn render_mounts() -> String {
+     // Root filesystem plus the pseudo-filesystems mounted unconditionally by
+     // `pseudofs::mount_all()` at boot. The root fs type is read live from the
+@@ -420,10 +445,12 @@
+         let ctx = FS_CONTEXT.lock();
+         ctx.root_dir().filesystem().name().to_string()
+     };
+-    let mut buf = format!("/dev/vda / {root_fstype} rw,relatime 0 0\n");
++    let atime = root_atime(&root_fstype);
++    let mut buf = format!("/dev/vda / {root_fstype} rw,{atime} 0 0\n");
+     buf.push_str("devtmpfs /dev devtmpfs rw,nosuid,relatime 0 0\n");
+     buf.push_str("tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n");
+     buf.push_str("tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
++    buf.push_str("tmpfs /run tmpfs rw,nosuid,nodev 0 0\n");
+     buf.push_str("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+     buf.push_str("sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n");
+     buf.push_str("debugfs /sys/kernel/debug debugfs rw,nosuid,nodev,noexec,relatime 0 0\n");
+@@ -441,10 +468,12 @@
+         let ctx = FS_CONTEXT.lock();
+         ctx.root_dir().filesystem().name().to_string()
+     };
+-    let mut buf = format!("21 20 {VIRTBLK_MAJOR}:0 / / rw,relatime - {root_fstype} /dev/vda rw\n");
++    let atime = root_atime(&root_fstype);
++    let mut buf = format!("21 20 {VIRTBLK_MAJOR}:0 / / rw,{atime} - {root_fstype} /dev/vda rw\n");
+     buf.push_str("22 21 0:5 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+     buf.push_str("23 22 0:16 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+     buf.push_str("24 21 0:17 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
++    buf.push_str("28 21 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n");
+     buf.push_str("25 21 0:18 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+     buf.push_str("26 21 0:19 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+     buf.push_str(
+@@ -1643,22 +1672,17 @@
+         SimpleDir::new_maker(fs.clone(), Arc::new(dynamic_debug))
+     });
+ 
+-    static ALL_SYMS: LazyInit<String> = LazyInit::new();
+-
+     let ksym = read_kallsyms();
+     KALLSYMS.init_once(ksym);
+ 
+-    root.add("kallsyms", {
+-        if !ALL_SYMS.is_inited() {
+-            ALL_SYMS.init_once(KALLSYMS.dump_all_symbols());
+-        }
+-        let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
++    root.add(
++        "kallsyms",
+         SpecialFsFile::new_regular_with_perm(
+             fs.clone(),
+-            seq_obj,
++            SymbolListing(ax_sync::Mutex::new(None)),
+             NodePermission::from_bits_truncate(0o444),
+-        )
+-    });
++        ),
++    );
+ 
+     let proc_dir = ProcFsHandler(fs.clone());
+     SimpleDir::new_maker(fs, Arc::new(proc_dir.chain(root)))
+--- a/os/StarryOS/starryos/linker.ld
++++ b/os/StarryOS/starryos/linker.ld
+@@ -30,7 +30,7 @@
+ 
+     .kallsyms : ALIGN(4K) {
+         __kallsyms_start = .;
+-        . += 8M; /* reserve space for kallsyms, can be recycled */
++        . += 2M; /* C906 release. axbuild rejects oversized symbol tables. */
+         __kallsyms_end = .;
+     }
+ }
+--- a/os/StarryOS/starryos/src/init.sh
++++ b/os/StarryOS/starryos/src/init.sh
+@@ -6,19 +6,18 @@
+ export TERM=xterm-256color
+ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ 
+-printf "Welcome to \033[96m\033[1mStarry OS\033[0m!\n"
+-env
+-echo
+-
+-printf "Use \033[1m\033[3mapk\033[0m to install packages.\n"
+-echo
+-
+-# Do your initialization here!
++echo "Starry OS / Phase 2"
+ 
+ if [ -f /usr/bin/starry-run-case-tests ]; then
+     echo "STARRY_GROUPED_AUTORUN_INIT"
+     export AXBUILD_GROUPED_AUTORUN_DONE=1
+-    sh /usr/bin/starry-run-case-tests
++    # R09 waits for the entire autonomous mission before starting Wi-Fi.
++    # Keep that ordering inside the hook, with the console usable meanwhile.
++    if [ -x /usr/bin/p2wifi ] && [ -x /usr/bin/prelim ]; then
++        sh /usr/bin/starry-run-case-tests </dev/null &
++    else
++        sh /usr/bin/starry-run-case-tests
++    fi
+ fi
+ 
+ # Pre-populate /run/udev/data/ so libudev considers our devices
+@@ -27,15 +26,11 @@
+ # startup after rule processing; we don't run udevd.  One empty file per
+ # known device node — libudev flips is_initialized=true as soon as the
+ # file is openable, regardless of contents.
+-mkdir /run 2>/dev/null
+-mkdir /run/udev 2>/dev/null
+-mkdir /run/udev/data 2>/dev/null
+-# Use touch instead of : > redirect — POSIX shell exits on redirect failure
+-touch /run/udev/data/c226:0 2>/dev/null || true    # /dev/dri/card0
+-touch /run/udev/data/c29:0 2>/dev/null || true     # /dev/fb0 (if present)
+-for i in 0 1 2 3 4 5 6 7; do
+-    touch "/run/udev/data/c13:$((64 + i))" 2>/dev/null || true
+-done
++if mkdir -p /run/udev/data; then
++    touch /run/udev/data/c226:0 /run/udev/data/c29:0 \
++        /run/udev/data/c13:64 /run/udev/data/c13:65 /run/udev/data/c13:66 /run/udev/data/c13:67 \
++        /run/udev/data/c13:68 /run/udev/data/c13:69 /run/udev/data/c13:70 /run/udev/data/c13:71 || true
++fi
+ 
+ # Visual-CI hook: when run_scenario.sh injects /test_runner.sh into the
+ # rootfs, fire it asynchronously before dropping to the login shell.
+@@ -54,8 +49,5 @@
+ 
+ cd "$HOME" || cd /
+ 
+-cat > /tmp/starry-shrc <<'EOF'
+ export PS1='${USER}@${HOSTNAME}:${PWD} # '
+-EOF
+-export ENV=/tmp/starry-shrc
+ exec /bin/sh -l -i

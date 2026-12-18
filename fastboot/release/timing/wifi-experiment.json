@@ -1,0 +1,42 @@
+{
+  "qemu_only": true,
+  "reference": [
+    {
+      "verify_ms": 1561.553,
+      "bind_attempt_ms": 2986.049
+    },
+    {
+      "verify_ms": 1670.418,
+      "bind_attempt_ms": 2863.251
+    },
+    {
+      "verify_ms": 1531.774,
+      "bind_attempt_ms": 2681.288
+    }
+  ],
+  "candidate": [
+    {
+      "verify_ms": 1167.016,
+      "bind_attempt_ms": 2378.77
+    },
+    {
+      "verify_ms": 1061.217,
+      "bind_attempt_ms": 2226.531
+    },
+    {
+      "verify_ms": 1104.9,
+      "bind_attempt_ms": 2294.487
+    }
+  ],
+  "faults": {
+    "program": "rejected",
+    "config": "rejected",
+    "identity": "rejected",
+    "manifest": "rejected",
+    "validator": "rejected"
+  },
+  "reference_sha256": "8156798a8567ff84c0436e4e47d7b8964dcb243f514ac276c20d9d46081c0afe",
+  "candidate_sha256": "c9a683f0fede3406255d8d2de361a39d9273545008b86421b47a791efcb468e6",
+  "reference_median_ms": 1561.553,
+  "candidate_median_ms": 1104.9
+}

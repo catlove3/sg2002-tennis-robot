@@ -1,0 +1,14 @@
+{
+  "board.bin": {
+    "bytes": 7888920,
+    "sha256": "db06b632c910b59781faeacf5f0c218bf06ec212ab16be80aa72762c0e0f12b4"
+  },
+  "starryos.uimg": {
+    "bytes": 3974856,
+    "sha256": "44051730848476a51afd2a576ac5c1c2861743ccbc5aea19ab454d6850b43fc8"
+  },
+  "board.lz4": {
+    "bytes": 3974188,
+    "sha256": "4f420cc506ae9c414f51669eff7759960d323a25721802f605d6ab0ff3e0363d"
+  }
+}

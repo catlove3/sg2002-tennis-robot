@@ -1,0 +1,175 @@
+--- a/platforms/someboot/src/timer.rs
++++ b/platforms/someboot/src/timer.rs
+@@ -1,4 +1,9 @@
+ use core::time::Duration;
++
++/// Raw counter before the primary hart prints its first line. No timer frequency
++/// lookup until the platform and device tree are fully available.
++#[cfg(target_arch = "riscv64")]
++pub static FIRST_LOG_TICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+ 
+ use crate::ArchTrait;
+ 
+--- a/platforms/someboot/src/arch/riscv64/entry.rs
++++ b/platforms/someboot/src/arch/riscv64/entry.rs
+@@ -71,6 +71,7 @@
+     }
+ 
+     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
++    crate::timer::FIRST_LOG_TICKS.store(crate::timer::ticks(), core::sync::atomic::Ordering::Relaxed);
+     println!("RISC-V64 SBI kernel entry.");
+ 
+     let kernel_code_start_lma = ext_sym_addr!(_head);
+--- a/os/arceos/modules/axruntime/src/lib.rs
++++ b/os/arceos/modules/axruntime/src/lib.rs
+@@ -162,6 +162,10 @@
+ 
+ /// Number of CPUs that have completed initialization.
+ static INITED_CPUS: AtomicUsize = AtomicUsize::new(0);
++
++/// Timer samples at driver discovery, filesystem mount and network setup.
++#[cfg(target_arch = "riscv64")]
++pub static BOOT_TICKS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+ 
+ fn is_init_ok() -> bool {
+     INITED_CPUS.load(Ordering::Acquire) == ax_hal::cpu_num()
+@@ -294,7 +298,11 @@
+     #[cfg(feature = "aic8800-wifi")]
+     wifi_glue::install_runtime();
+ 
++    #[cfg(target_arch = "riscv64")]
++    BOOT_TICKS[0].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
+     devices::probe_all_devices();
++    #[cfg(target_arch = "riscv64")]
++    BOOT_TICKS[1].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
+ 
+     #[cfg(feature = "rtc")]
+     ax_println!(
+@@ -303,6 +311,8 @@
+     );
+ 
+     fs::init(ax_hal::boot::bootargs());
++    #[cfg(target_arch = "riscv64")]
++    BOOT_TICKS[2].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
+ 
+     #[cfg(feature = "display")]
+     devices::init_display();
+@@ -312,6 +322,8 @@
+ 
+     #[cfg(feature = "net")]
+     devices::init_net();
++    #[cfg(target_arch = "riscv64")]
++    BOOT_TICKS[3].store(ax_hal::time::current_ticks() as usize, Ordering::Relaxed);
+ 
+     #[cfg(feature = "vsock")]
+     devices::init_vsock();
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -172,5 +172,8 @@
+ [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
+ riscv.workspace = true
+ 
++[target.'cfg(target_arch = "riscv64")'.dependencies]
++someboot.workspace = true
++
+ [target.'cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))'.dependencies]
+ ax-page-table-multiarch = { workspace = true, features = ["copy-from"] }
+--- a/os/StarryOS/kernel/src/entry.rs
++++ b/os/StarryOS/kernel/src/entry.rs
+@@ -94,6 +94,11 @@
+ 
+     let task = {
+         let _guard = NoPreemptIrqSave::new();
++        #[cfg(target_arch = "riscv64")]
++        crate::pseudofs::proc::INIT_TICKS.store(
++            ax_runtime::hal::time::current_ticks() as usize,
++            core::sync::atomic::Ordering::Relaxed,
++        );
+         let task = spawn_task(task);
+         add_task_to_table(&task);
+         tty::arm_console_irq();
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -1433,6 +1433,49 @@
+     }
+ }
+ 
++#[cfg(target_arch = "riscv64")]
++pub(crate) static INIT_TICKS: AtomicUsize = AtomicUsize::new(0);
++
++#[cfg(target_arch = "riscv64")]
++static OUTPUT_TICKS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
++
++/// Observe only fixed boot tokens on the console. Never retain the stream.
++/// Caller holds the serial output lock. Writes can split a token at any byte.
++#[cfg(target_arch = "riscv64")]
++pub(crate) fn boot_console(bytes: &[u8]) {
++    const MARKS: [&[u8]; 3] = [b"root@starry:/root # ", b"P2_DEBUG_READY R09", b"P2_WIFI_READY "];
++    static PREFIX: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
++    for (i, token) in MARKS.iter().enumerate() {
++        if OUTPUT_TICKS[i].load(Ordering::Relaxed) != 0 {
++            continue;
++        }
++        let mut n = PREFIX[i].load(Ordering::Relaxed);
++        for &b in bytes {
++            if token[n] == b {
++                n += 1;
++                if n == token.len() {
++                    OUTPUT_TICKS[i].store(ax_runtime::hal::time::current_ticks() as usize, Ordering::Relaxed);
++                    n = 0;
++                    break;
++                }
++            } else {
++                n = usize::from(token[0] == b);
++            }
++        }
++        PREFIX[i].store(n, Ordering::Relaxed);
++    }
++}
++
++#[cfg(target_arch = "riscv64")]
++fn boot_times() -> String {
++    let us = |v: &AtomicUsize| ax_runtime::hal::time::ticks_to_nanos(v.load(Ordering::Relaxed) as u64) / 1000;
++    let [probe, drivers, fs, net] = ax_runtime::BOOT_TICKS.each_ref().map(us);
++    let [prompt, manual, wifi] = OUTPUT_TICKS.each_ref().map(us);
++    let entry = us(&someboot::timer::FIRST_LOG_TICKS);
++    let init = us(&INIT_TICKS);
++    format!("v1 entry={entry} probe={probe} drivers={drivers} fs={fs} net={net} init={init} prompt={prompt} hook={manual} wifi={wifi}\n")
++}
++
+ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+     let mut root = DirMapping::new();
+     root.add(
+@@ -1468,6 +1511,8 @@
+         "cpuinfo",
+         SimpleFile::new_regular(fs.clone(), || Ok(render_cpuinfo())),
+     );
++    #[cfg(target_arch = "riscv64")]
++    root.add("p2_boot_us", SimpleFile::new_regular(fs.clone(), || Ok(boot_times())));
+     root.add(
+         "uptime",
+         SimpleFile::new_regular(fs.clone(), || {
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
+@@ -642,6 +642,10 @@
+             }
+             written += count;
+         }
++        #[cfg(target_arch = "riscv64")]
++        if self.backend.number == 0 {
++            crate::pseudofs::proc::boot_console(buf);
++        }
+     }
+ 
+     fn try_write(&self, buf: &[u8]) -> usize {
+@@ -655,6 +659,10 @@
+             return 0;
+         };
+         let (count, outcome) = self.backend.submit_tx(buf);
++        #[cfg(target_arch = "riscv64")]
++        if self.backend.number == 0 {
++            crate::pseudofs::proc::boot_console(&buf[..count]);
++        }
+         publish_serial_outcome(&self.backend, outcome, false);
+         count
+     }

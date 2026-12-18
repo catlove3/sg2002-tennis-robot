@@ -1,0 +1,37 @@
+{
+  "app_sha256": "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca",
+  "revision": 1797595462504098998,
+  "mode": "manual",
+  "count": 22,
+  "raw": [
+    "R09_STAGES v1 entry=3737257 probe=4114978 drivers=5084592 fs=5147460 net=5185681 init=5213417 prompt=5660594 hook=5703310 wifi=12131682",
+    "R09_SHELL kernel_us=1923337 counter_us=5660594",
+    "R09_CLOCK uptime_us=17312286 span_ns=68720 pid=32",
+    "R09_BOOT phase=sync_pid lo_us=5764129 hi_us=5764199"
+  ],
+  "motion_requested": false,
+  "unchanged_state": true,
+  "counter_us": {
+    "entry": 3737257,
+    "probe": 4114978,
+    "drivers": 5084592,
+    "fs": 5147460,
+    "net": 5185681,
+    "init": 5213417,
+    "prompt": 5660594,
+    "hook": 5703310,
+    "wifi": 12131682
+  },
+  "durations_us": {
+    "probe": 377721,
+    "drivers": 969614,
+    "fs": 62868,
+    "net": 38221,
+    "init": 27736,
+    "prompt": 1923337,
+    "hook": 1966053,
+    "wifi": 8394425
+  },
+  "uptime_us": 17312286,
+  "date": "2026-12-18T20:08:54.093282+08:00"
+}

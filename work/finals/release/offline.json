@@ -1,0 +1,35 @@
+{
+  "app": "/usr/bin/prelim",
+  "old_sha256": "42d8714185764993dbbcc9159ad933d92d6e2d96c780cf3264c9502da2a328e3",
+  "sha256": "9b610a7c0dc4e5cf90631e2a0c6d981333d60375a7e784db4c7aed0657fe59b5",
+  "size": 1135824,
+  "original_root": "00071f53b43225fce26badc1946a8883bd358cacc9097de50d4ec54a236c6d89",
+  "new_root": "d71a8dabe6a8b08215a35fdb83cb6227f62815db1dea15b97627968112da2474",
+  "original_mode": "manual",
+  "mode": "manual",
+  "changed_blocks": 283,
+  "meta_blocks": [
+    0,
+    1,
+    14,
+    55
+  ],
+  "tests": "offline root verified, same inode 380 warning",
+  "boot": {
+    "log": "test.jsonl",
+    "kernel": "cad8f105087d3fda6562c554120e5d32f8225bc4fd1132bd336b3ee3405a3208",
+    "case": "standby",
+    "launch_shell_ms": 915.197147,
+    "shell_ms": 828.609128,
+    "hook_ms": 589.67146,
+    "answer_ms": 1208.543377,
+    "service_ms": 3358.860183,
+    "bind_ms": 3511.382896,
+    "begin_ms": 5371.419871,
+    "end_ms": 7252.332506,
+    "four_exec_ms": 1880.912635,
+    "free_kib": 498657,
+    "diskstats": "254       0 vda 2943 0 23523 0 565 0 4520 0 0 0 0",
+    "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10"
+  }
+}

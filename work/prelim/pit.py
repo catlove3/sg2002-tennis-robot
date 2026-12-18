@@ -65,7 +65,17 @@ def get_log(c, key):
 def summary(text):
     frames = []
     sampled = "TRACE_SAMPLED " in text
+    boot = False
+    if "R09_STAGES " in text:
+        from boot_times import display, parse
+        try:
+            display(parse(text))
+            boot = True
+        except ValueError as exc:
+            print("开机计时未通过核对", exc)
     for row in text.splitlines():
+        if boot and row.startswith(("R09_STAGES ", "R09_SHELL ", "R09_CLOCK ", "R09_BOOT ")):
+            continue
         if row.startswith("SPEED "):
             print("速度档位、程序输入和底盘 PWM", row[6:])
             continue

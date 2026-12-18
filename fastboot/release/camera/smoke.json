@@ -1,0 +1,61 @@
+{
+  "qemu_only": true,
+  "source_root": "82b6fa350e11c5b226bfb9b99a88159ac9429c57d74596b0c2d78c6dd6e98c76",
+  "app": "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca",
+  "board_fit": "aff8020caa49b4c8e7a11cab1252e0210ef4d7910f51497a057e921b9f459776",
+  "virtual_kernel": "dcc6241c57bc13420e70366020048d7aeb045f4fe101dd12ce5b0ec6db65c546",
+  "mock_gate_log": "5199edb8dd284d95a7cc31e123504bf3f0e5691820cbd644e6a67e0914199700",
+  "manual": [
+    {
+      "stages_us": {
+        "entry": 25655,
+        "probe": 142229,
+        "drivers": 188774,
+        "fs": 237106,
+        "net": 241866,
+        "init": 297395,
+        "prompt": 680974,
+        "hook": 663096,
+        "wifi": 0
+      },
+      "internal_us": 655319,
+      "console_us": 654976,
+      "log": "e04d1844c10da3a20058fddd43ac63fce15d55540cf75eba3c30d1f3e95f76fe"
+    },
+    {
+      "stages_us": {
+        "entry": 26349,
+        "probe": 151458,
+        "drivers": 198164,
+        "fs": 254580,
+        "net": 259273,
+        "init": 315816,
+        "prompt": 746215,
+        "hook": 703271,
+        "wifi": 0
+      },
+      "internal_us": 719866,
+      "console_us": 719554,
+      "log": "023941416027152660a62908557099ef86291248b23bfb9077c6f3a5e47783ac"
+    }
+  ],
+  "auto": {
+    "qemu_only": true,
+    "source_root": "82b6fa350e11c5b226bfb9b99a88159ac9429c57d74596b0c2d78c6dd6e98c76",
+    "app_sha256": "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca",
+    "virtual_kernel_sha256": "dcc6241c57bc13420e70366020048d7aeb045f4fe101dd12ce5b0ec6db65c546",
+    "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
+    "virtual_trials_added": 1,
+    "boot_order": [
+      "P2_START R09",
+      "R09_UART servo=1 bucket=1",
+      "[R09] EXIT ",
+      "P2_DEBUG_READY R09",
+      "P2_WIFI_CHECK_OK",
+      "P2_WIFI_WAIT bind"
+    ],
+    "stopped_at": "missing /dev/cvi-tpu0",
+    "physical_first_motion_us": null,
+    "console_sha256": "93f47a4a06f43f5e3901c6aada6d9209218e857bbacd332d881e34962c080ba6"
+  }
+}

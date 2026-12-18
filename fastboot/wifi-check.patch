@@ -1,0 +1,51 @@
+--- a/src/slots.rs
++++ b/src/slots.rs
+@@ -118,9 +118,47 @@
+     }
+     Ok(())
+ }
++// R09's pinned p2pair audit validates both SHA-256 member digests, the
++// combined digest, permissions, ELF and calibration in a single file pass.
++// Keep the local 8 MiB limit and car-specific source binding; the standalone
++// verifier accepts larger packages and does not know source.sha256.
++// Installations and explicit verification requests retain both checks.
++fn audit_boot(k: &str) -> Result<()> {
++    const VALIDATOR: &str = "/usr/bin/p2pair";
++    const EXPECTED: &str = "4df77fd8e4adbdbf065673ecb0b4256e463ef3129320a6972d3f189af4fcc148";
++    need(key_ok(k), "digest")?;
++    let file = slot(k).join("header.bin");
++    let meta = fs::symlink_metadata(&file)?;
++    need(meta.is_file() && meta.len() == HEAD as u64, "stored header")?;
++    let h = fs::read(&file)?;
++    header(&h)?;
++    need(
++        fs::symlink_metadata(VALIDATOR)?.is_file() && sha_file(VALIDATOR)? == EXPECTED,
++        "validator digest",
++    )?;
++    let ok = Command::new(VALIDATOR)
++        .arg("check")
++        .arg(k)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .status()?
++        .success();
++    need(ok, "pair integrity or calibration")?;
++    need(
++        fs::read(&file)? == h && selected()? == k,
++        "changed during audit",
++    )?;
++    header(&h)?;
++    Ok(())
++}
+ pub fn recover(test: bool) -> Result<()> {
+     let k = selected()?;
+-    check(&k, test)?;
++    if test {
++        check(&k, true)?;
++    } else {
++        audit_boot(&k)?;
++    }
+     clear(Path::new(PART))?;
+     for old in versions()? {
+         if old != k {

@@ -1,0 +1,172 @@
+{
+  "paired": {
+    "reference": {
+      "kernel_sha256": "5504c1c925b93cf91ea28792bd21228023e60441df8022a8f6430f3227e10a84",
+      "medians": {
+        "launch_shell_ms": 3518.505,
+        "shell_ms": 3453.109,
+        "hook_ms": 593.699,
+        "service_ms": 3010.261,
+        "bind_ms": 3183.86,
+        "answer_ms": 3618.673,
+        "begin_ms": 7666.47,
+        "end_ms": 9432.417,
+        "four_exec_ms": 1734.3,
+        "free_kib": 489873.0,
+        "read_requests": 3203.5,
+        "write_requests": 850.0
+      },
+      "max_shell_ms": 3574.492,
+      "runs": [
+        {
+          "log": "00-reference.jsonl",
+          "sha256": "aa1929ad5654d3caa52cf1924fde69a59204e95e7c5d7bf65df8fa2f6d97ec62",
+          "launch_shell_ms": 3470.062,
+          "shell_ms": 3411.633,
+          "hook_ms": 595.103,
+          "service_ms": 3014.936,
+          "bind_ms": 3171.464,
+          "answer_ms": 3570.069,
+          "begin_ms": 7622.12,
+          "end_ms": 9432.436,
+          "four_exec_ms": 1810.317,
+          "free_kib": 489873,
+          "read_requests": 3205,
+          "write_requests": 853
+        },
+        {
+          "log": "01-reference.jsonl",
+          "sha256": "521026aa81455b07f02701ef1959ab93572355b872283946803c61beaaf3331a",
+          "launch_shell_ms": 3372.262,
+          "shell_ms": 3318.124,
+          "hook_ms": 586.232,
+          "service_ms": 2821.384,
+          "bind_ms": 2991.672,
+          "answer_ms": 3502.004,
+          "begin_ms": 7544.8,
+          "end_ms": 9269.667,
+          "four_exec_ms": 1724.867,
+          "free_kib": 489873,
+          "read_requests": 3199,
+          "write_requests": 841
+        },
+        {
+          "log": "02-reference.jsonl",
+          "sha256": "cc338a064b8428b718cdd6423019da94517a2676cf7a5a077f0447851d6c0640",
+          "launch_shell_ms": 3566.948,
+          "shell_ms": 3494.585,
+          "hook_ms": 592.295,
+          "service_ms": 3005.586,
+          "bind_ms": 3196.255,
+          "answer_ms": 3667.277,
+          "begin_ms": 7710.819,
+          "end_ms": 9454.551,
+          "four_exec_ms": 1743.732,
+          "free_kib": 489873,
+          "read_requests": 3205,
+          "write_requests": 853
+        },
+        {
+          "log": "03-reference.jsonl",
+          "sha256": "49cb5fe4153167a242f33133360f5891241d56cead5605f62d06a090cf68d97f",
+          "launch_shell_ms": 3661.449,
+          "shell_ms": 3574.492,
+          "hook_ms": 711.087,
+          "service_ms": 3120.767,
+          "bind_ms": 3297.279,
+          "answer_ms": 3758.213,
+          "begin_ms": 7796.648,
+          "end_ms": 9432.398,
+          "four_exec_ms": 1635.75,
+          "free_kib": 489872,
+          "read_requests": 3202,
+          "write_requests": 847
+        }
+      ]
+    },
+    "fast": {
+      "kernel_sha256": "cad8f105087d3fda6562c554120e5d32f8225bc4fd1132bd336b3ee3405a3208",
+      "medians": {
+        "launch_shell_ms": 773.071,
+        "shell_ms": 709.947,
+        "hook_ms": 450.56,
+        "answer_ms": 1070.806,
+        "service_ms": 2832.102,
+        "bind_ms": 2983.469,
+        "begin_ms": 5245.852,
+        "end_ms": 6992.542,
+        "four_exec_ms": 1762.983,
+        "free_kib": 498657.0,
+        "read_requests": 2943.0,
+        "write_requests": 565.0
+      },
+      "max_shell_ms": 770.934,
+      "runs": [
+        {
+          "log": "00-fast.jsonl",
+          "sha256": "3ca0cbe6bf745bd11a1583629913670fb8a1004352f892d8ed5c97df4a55e691",
+          "launch_shell_ms": 761.705,
+          "shell_ms": 698.474,
+          "hook_ms": 418.759,
+          "answer_ms": 1044.703,
+          "service_ms": 2700.202,
+          "bind_ms": 2857.585,
+          "begin_ms": 5250.776,
+          "end_ms": 6927.964,
+          "four_exec_ms": 1677.189,
+          "free_kib": 498657,
+          "read_requests": 2943,
+          "write_requests": 565
+        },
+        {
+          "log": "01-fast.jsonl",
+          "sha256": "fc86a037389017a2cbf8c48884c48f74f09847d5807428c7579326bf5b1ff3e2",
+          "launch_shell_ms": 860.59,
+          "shell_ms": 770.934,
+          "hook_ms": 482.931,
+          "answer_ms": 1107.064,
+          "service_ms": 2956.484,
+          "bind_ms": 3105.848,
+          "begin_ms": 5537.049,
+          "end_ms": 7391.006,
+          "four_exec_ms": 1853.957,
+          "free_kib": 498657,
+          "read_requests": 2943,
+          "write_requests": 565
+        },
+        {
+          "log": "02-fast.jsonl",
+          "sha256": "c61c33068f5ab3ecbdf68ee179f25bd3f43764ddbd87a805d1d0e1cfb73e474e",
+          "launch_shell_ms": 784.437,
+          "shell_ms": 721.421,
+          "hook_ms": 442.912,
+          "answer_ms": 1096.909,
+          "service_ms": 2994.335,
+          "bind_ms": 3154.817,
+          "begin_ms": 5240.928,
+          "end_ms": 7057.121,
+          "four_exec_ms": 1816.194,
+          "free_kib": 498657,
+          "read_requests": 2943,
+          "write_requests": 565
+        },
+        {
+          "log": "03-fast.jsonl",
+          "sha256": "2aed65d0780449e542936082c8a98cd136e200b5f7971145a1ecf9c788ff8b99",
+          "launch_shell_ms": 740.581,
+          "shell_ms": 681.467,
+          "hook_ms": 458.208,
+          "answer_ms": 981.285,
+          "service_ms": 2707.721,
+          "bind_ms": 2861.09,
+          "begin_ms": 5092.234,
+          "end_ms": 6802.005,
+          "four_exec_ms": 1709.772,
+          "free_kib": 498657,
+          "read_requests": 2943,
+          "write_requests": 565
+        }
+      ]
+    }
+  }
+}

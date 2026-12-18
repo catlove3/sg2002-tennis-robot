@@ -1,0 +1,19 @@
+{
+  "qemu_only": true,
+  "source_root": "82b6fa350e11c5b226bfb9b99a88159ac9429c57d74596b0c2d78c6dd6e98c76",
+  "app_sha256": "0e683c3b5eb8dd70ed9fd9955d3fffab45c5164492cd5e1577489659bb49d1ca",
+  "virtual_kernel_sha256": "2e63723aada26f66bd34c17f7d82f563863af111c7a90ba6b8de4e0d1ca2d42e",
+  "controller": "TEN_START field=1 rule=Split chart=15109.csv balls=10",
+  "virtual_trials_added": 1,
+  "boot_order": [
+    "P2_START R09",
+    "R09_UART servo=1 bucket=1",
+    "[R09] EXIT ",
+    "P2_DEBUG_READY R09",
+    "P2_WIFI_CHECK_OK",
+    "P2_WIFI_WAIT bind"
+  ],
+  "stopped_at": "missing /dev/cvi-tpu0",
+  "physical_first_motion_us": null,
+  "console_sha256": "475682aa6208ffc553e04ad2225195b70f661fa0304859bcacb50d5c0aa06dc9"
+}
