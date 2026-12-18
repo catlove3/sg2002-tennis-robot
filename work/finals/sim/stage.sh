@@ -18,7 +18,8 @@ for target in prior current; do
     mkdir "$dest/$target"
     git -C "$repo" archive "$rev" "$decision/core/src" | tar -x -C "$dest/$target" --strip-components=5
     cp "$decision/ten/arm.rs" "$dest/$target/src/arm.rs"
-    sed -n 's|  core/src/|  src/|p' "work/finals/$slot/src.sha256" > "$dest/$target/verify.sha256"
+    git -C "$repo" show "8d3e8de:work/finals/$slot/src.sha256" |
+        sed -n 's|  core/src/|  src/|p' > "$dest/$target/verify.sha256"
     (
         cd "$dest/$target"
         sha256sum -c --quiet verify.sha256
@@ -27,5 +28,12 @@ for target in prior current; do
 done
 cp -r "$decision/replay" "$dest/"
 cp "$decision"/{bench/Decision.json,ten/paired.csv} work/finals/sim/{run.sh,prepare.py,stride.rs} "$dest/"
+cp work/finals/sim/{study.sh,study.py} "$dest/"
+cp work/finals/sim/retest.sh "$dest/"
+mkdir "$dest/updated"
+git -C "$repo" archive b9cb20b "$decision/core/src" "$decision/core/Cargo.toml" "$decision/core/Cargo.lock" |
+    tar -x -C "$dest/updated" --strip-components=5
+cp "$decision/ten/arm.rs" "$dest/updated/src/arm.rs"
+(cd "$dest/updated" && find src -type f | LC_ALL=C sort | xargs sha256sum >core.sha256)
 (cd "$dest/replay" && sha256sum -c --quiet sources.sha256)
 diff -qr "$decision/core/data" "$dest/replay/src/core/data"
