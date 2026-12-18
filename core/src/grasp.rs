@@ -91,22 +91,38 @@ impl Window {
         else {
             return self.reset_hits();
         };
+        // When a metered feed follows inspection, its distance comes from
+        // the four fixes. Shift the inspection point by at most one range
+        // tolerance if both rays support the remaining feed. Corrections
+        // below still use the nominal stand and never inherit this shift.
         let stand = GRIP + ahead;
+        let feed = if ahead > 0.
+            && (raw.range - at_stop.range).abs() <= opt.range_tolerance
+            && [raw, at_stop]
+                .iter()
+                .all(|p| (0.025..=0.110).contains(&(p.range - GRIP)))
+        {
+            ahead + (at_stop.range - stand).clamp(-opt.range_tolerance, opt.range_tolerance)
+        } else {
+            ahead
+        };
         // Bound both axes using the trace of the *relative* covariance.
         // It includes yaw uncertainty and pose/ball cross-correlation.
-        let width = opt.range_tolerance.min(stand * opt.bearing_tolerance.sin());
+        let width = opt
+            .range_tolerance
+            .min((GRIP + feed) * opt.bearing_tolerance.sin());
         if !(0.0..=0.5 * width).contains(&sigma_m) {
             return self.reset_hits();
         }
         let inside = |p: Polar| {
-            (p.range - stand).abs() <= opt.range_tolerance
+            (p.range - GRIP - feed).abs() <= opt.range_tolerance
                 && p.bearing.abs() <= opt.bearing_tolerance
         };
         if inside(raw) && inside(at_stop) {
             // Only this exposure can earn a hit. Test stability and aim the
             // optional metered feed with the posterior, never the raw box.
             // Each of the four views already has a measured wheel stop.
-            return self.jaw_point(at_stop, exposure, opt, ahead, 0.);
+            return self.jaw_point(at_stop, exposure, opt, feed, 0.);
         }
         // Suppress each disputed axis separately. A noisy distance must not
         // add a backward command to a well-supported turn, or vice versa.

@@ -458,6 +458,29 @@ fn a_failed_turn_at_the_waypoint_never_starts_the_long_straight() {
 }
 
 #[test]
+fn measured_feed_uses_the_observed_range_on_either_side_of_the_inspection_point() {
+    let cal = fixture();
+    for (range, ticks) in [(0.252, 1050), (0.310, 2500)] {
+        let mut r = Replay::new(vec![ball(range, 0.); 18]);
+        r.feed_ticks = Some(ticks);
+        let (mut d, leg) = at_range(&mut r, &cal, range);
+        d.preview_m = 0.070;
+        assert_eq!(d.confirm(leg, Options::example(), leg.target), Ok(0.188));
+        assert_eq!(d.report.terminal_images, 4);
+        let [Command::Pulse {
+            key: 8001,
+            pivot: false,
+            cmd,
+            ..
+        }] = r.commands.as_slice()
+        else {
+            panic!("unexpected commands {:?}", r.commands)
+        };
+        assert!((cmd.settled_metres - (range - GRIP)).abs() < 0.001);
+    }
+}
+
+#[test]
 fn both_race_charts_keep_the_bend_outside_the_next_ball_and_clear_of_the_wall() {
     for (field, path) in [
         (
