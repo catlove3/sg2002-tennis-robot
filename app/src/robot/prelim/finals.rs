@@ -1,15 +1,18 @@
-//! Map-free visual + dual-Kalman 10-ball race runner for SG2002 hardware.
+//! Map-free visual + dual-Kalman 10-ball race runner for SG2002 hardware
+//! (dual red buckets on left & right corners of the starting baseline).
 //!
 //! Replaces the static table-driven route (`33133.csv`) with live YOLO ball
-//! detection, red bucket and brown carton segmentation, wheel odometry, a
-//! multi-ball map with two fixed landmarks, and image-space Kalman
-//! visual servoing (`hunt.rs`). Compatible with `race.toml`, `pilot.toml`,
-//! `pit.py`, and `--check` / `--probe` / `--look` / `--once-race`.
+//! detection, multi-region red-bucket segmentation, cumulative `GET_ENCODER`
+//! odometry, world-frame multi-ball + dual-red-bucket 2D Kalman tracking,
+//! path-optimal nearest/unobstructed bucket choice, controlled outbound chase,
+//! full-speed straight-dash return, and bucket-safe high-arm release.
 #[path = "hunt.rs"]
 mod hunt;
 
 use super::*;
-use hunt::{EncoderOdom, HuntAction, HuntController, Phase, SensorFrame, TARGET_BALLS};
+use hunt::{
+    BinSide, EncoderOdom, HuntAction, HuntController, Phase, PriorPlan, SensorFrame, TARGET_BALLS,
+};
 use tennis_route::course::Rule;
 
 include!("release.rs");
@@ -45,10 +48,10 @@ fn read_joints(car: &mut Car, cfg: Config) -> Option<[f32; 3]> {
     angles(cfg, raw)
 }
 
-// The launcher redirects stdout to race.log. StarryOS writes a cached
-// file and its ext4 metadata on fsync. No file is reopened or truncated.
+// Flush stdout (redirected to race.log) at key milestones so power-off never
+// leaves a zero-byte log on StarryOS.
 fn sync_race_log() {
-    // SAFETY: fsync uses an integer descriptor and borrows no Rust memory.
+    // SAFETY: fsync operates on a valid integer fd without borrowing Rust memory.
     unsafe {
         libc::fsync(libc::STDOUT_FILENO);
     }
@@ -131,10 +134,13 @@ fn execute_pick(
         arm.set_angle(1, a.servo1_lift, t.lift_ms);
     }
     car.wait((t.lift_ms + t.pad_ms) as u64)?;
+    // Retry ONLY when claw readback positively confirms empty jaw (`Missed`).
+    // If UART readback is temporarily unreadable (`Unknown`), assume held and
+    // proceed rather than throwing away a ball.
     let grip = crate::arm::verified_grip(car.arm()?.query_position(2), &a);
     println!("TEN_GRIP {} {grip:?}", us(start));
     sync_race_log();
-    let held = matches!(grip, crate::arm::GrabVerdict::Held { .. });
+    let held = !matches!(grip, crate::arm::GrabVerdict::Missed { .. });
     if !held {
         home_arm(car, cfg, t, (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)?;
     }
@@ -155,7 +161,7 @@ fn execute_release(
     car.brake()?;
     println!("OPEN {}", us(start));
     // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
-    // lift pose so bending toward servo1_ready never sweeps into the bucket rim.
+    // lift pose so folding toward servo1_ready never sweeps into the bucket rim.
     car.arm()?.set_angle(2, cfg.arm.id2_angle_open, t.open_ms);
     wait_arm(car, (t.open_ms + t.pad_ms) as u64)?;
     println!(
@@ -177,50 +183,37 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
         || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
 }
 
-// One I422 chroma sample per 4 x 2 pixels. On the supplied carton photo
-// the flaps are around (U,V)=(108,138), the dark side (116,135) and
-// the beige floor (121,130). Red and yellow fall outside this hue band.
-fn scan_carton(
-    pixels: &[u8],
-    grid: &mut [u8],
-    w: i32,
-    h: i32,
-    regions: &mut Vec<bucket::BucketResult>,
-) {
-    let width = w as usize;
-    let n = (w * h) as usize;
-    let (y, uv) = pixels.split_at(n);
-    let (u, v) = uv.split_at(n / 2);
-    let mask = &mut grid[..n / 8];
-    for (row, line) in mask.chunks_exact_mut(width / 4).enumerate() {
-        for (col, sample) in line.iter_mut().enumerate() {
-            let i = row * width + col * 2;
-            let du = 128 - i32::from(u[i]);
-            let dv = i32::from(v[i]) - 128;
-            *sample = u8::from(
-                (32..=204).contains(&y[i * 2])
-                    && dv >= 5
-                    && du >= dv
-                    && du * 2 <= dv * 7
-                    && du + dv >= 16,
-            );
+fn load_runtime_prior() -> Option<PriorPlan> {
+    let path = Path::new(BASE).join("prior.toml");
+    let text = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("TEN_PRIOR none");
+            return None;
         }
+    };
+    let plan = PriorPlan::parse(&text);
+    for w in &plan.warnings {
+        println!("TEN_PRIOR_WARN {w}");
     }
-    bucket::red_components(mask, w / 2, h / 2, w * h / 400, regions);
-    regions.retain_mut(|r| {
-        r.x *= 2;
-        r.y *= 2;
-        r.cx *= 2;
-        r.cy *= 2;
-        r.w *= 2;
-        r.h *= 2;
-        let fill = r.area_ratio * (w * h) as f32 / (r.w * r.h) as f32;
-        fill >= 0.46 && r.w * 2 >= r.h && r.w <= 4 * r.h && r.y + r.h > h / 2
-    });
+    if plan.is_empty() {
+        println!("TEN_PRIOR empty");
+        return None;
+    }
+    println!(
+        "TEN_PRIOR balls={} left_bin={:?} right_bin={:?} order_m={:.2}",
+        plan.balls.len(),
+        plan.left_bin,
+        plan.right_bin,
+        plan.order_bonus_m.unwrap_or(0.65)
+    );
+    Some(plan)
 }
 
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
-    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=start-right-red,start-left-carton");
+    println!(
+        "TEN_START field={FIELD} mode=visual-kalman-dual-red balls={TARGET_BALLS} bins=left-red,right-red"
+    );
     sync_race_log();
     preflight(t, cfg)?;
     let mut vision = Vision::open(t, start)?;
@@ -238,8 +231,10 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         if let Ok((_, counts)) = car.m.counts() {
             odom.observe(us(start), counts);
         }
-        let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS).with_carton();
-        let mut carton_regions = Vec::new();
+        let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS);
+        if let Some(prior) = load_runtime_prior() {
+            ctrl.apply_prior(&prior);
+        }
         let mut last_phase = ctrl.phase;
         let mut last_drop_pos: Option<court_predict::geom::Point> = None;
         let mut index = 0u64;
@@ -252,13 +247,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 ctrl.on_camera_braked();
                 Ok(())
             })?;
-            scan_carton(
-                &vision.frame.pixels,
-                &mut vision.grid,
-                image.w,
-                image.h,
-                &mut carton_regions,
-            );
             let now = us(start);
             let counts = car.m.counts();
             let encoder_valid = counts.is_ok();
@@ -266,44 +254,41 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 Ok((_, counts)) => odom.observe(now, counts),
                 Err(_) => (0.0, 0.0),
             };
-            let mut frame = SensorFrame {
+            let frame = SensorFrame {
                 stamp_us: image.stamp,
                 now_us: now,
                 w: image.w,
                 h: image.h,
                 balls: &image.boxes,
                 red_regions: &vision.red_regions,
-                carton_regions: &carton_regions,
                 encoder_valid,
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
+                stopped: odom.stopped(),
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
-            let previous_bins = [Some(ctrl.bin), ctrl.other];
-            let previous_via = ctrl.via;
-            let action = ctrl.step(&mut frame);
-            if let Some(wp) = ctrl.via.filter(|_| previous_via.is_none()) {
+            let prev_left_conf = ctrl.bins.left.confirmed;
+            let prev_right_conf = ctrl.bins.right.confirmed;
+            let action = ctrl.step(&frame);
+            if !prev_left_conf && ctrl.bins.left.confirmed {
+                let p = ctrl.bins.left.pos;
                 println!(
-                    "TEN_VIA {now} x_mm={:.0} y_mm={:.0}",
-                    wp.x * 1000.0,
-                    wp.y * 1000.0
+                    "TEN_BIN_LOCK {now} side=Left forward_mm={:.0} left_mm={:.0}",
+                    p.x * 1000.0,
+                    p.y * 1000.0
                 );
             }
-            odom.pose = frame.pose;
-            for (before, after) in previous_bins.into_iter().zip([Some(ctrl.bin), ctrl.other]) {
-                if let (Some(prev), Some(bin)) = (before, after) {
-                    if !prev.confirmed && bin.confirmed {
-                        println!(
-                            "TEN_BIN_LOCK {now} forward_mm={:.0} left_mm={:.0} target={:?}",
-                            bin.pos.x * 1000.0,
-                            bin.pos.y * 1000.0,
-                            bin.kind
-                        );
-                    }
-                }
+            if !prev_right_conf && ctrl.bins.right.confirmed {
+                let p = ctrl.bins.right.pos;
+                println!(
+                    "TEN_BIN_LOCK {now} side=Right forward_mm={:.0} left_mm={:.0}",
+                    p.x * 1000.0,
+                    p.y * 1000.0
+                );
             }
+
             let phase_changed = ctrl.phase != last_phase;
             if phase_changed {
                 if last_phase == Phase::PostDropBackoff && ctrl.phase == Phase::PostDropTurn {
@@ -319,8 +304,9 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                         }
                     }
                 }
+                let bp = ctrl.active_bin_goal();
                 println!(
-                    "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) bin=({:.2},{:.2},conf={})",
+                    "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) side={:?} bin=({:.2},{:.2},conf={})",
                     now,
                     last_phase,
                     ctrl.phase,
@@ -328,9 +314,10 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     TARGET_BALLS,
                     ctrl.balls.active_count(),
                     ctrl.balls.confirmed_count(),
-                    ctrl.bin.pos.x,
-                    ctrl.bin.pos.y,
-                    ctrl.bin.confirmed
+                    ctrl.active_bin_side(),
+                    bp.x,
+                    bp.y,
+                    ctrl.bins.active_slot().confirmed
                 );
                 last_phase = ctrl.phase;
             }
@@ -338,20 +325,13 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 println!("TRACE_SAMPLED {} routine_frames_only", now);
             }
             if log_hunt_frame(index, phase_changed, action) {
-                let visible = |kind| {
-                    [Some(ctrl.bin), ctrl.other]
-                        .into_iter()
-                        .flatten()
-                        .find(|b| b.kind == kind)
-                        .and_then(|b| b.visible)
+                let (cx, a) = ctrl.active_red().map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
+                let side_tag = match ctrl.active_bin_side() {
+                    BinSide::Left => 'L',
+                    BinSide::Right => 'R',
                 };
-                let (cx, a) =
-                    visible(hunt::Target::Red).map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
-                if let Some(b) = visible(hunt::Target::Carton) {
-                    println!("TEN_BOX {now} cx={} bottom={}", b.cx, b.y + b.h);
-                }
                 println!(
-                    "H {} {:?} {}/{} n={} map={} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
+                    "H {} {:?} {}/{} n={} map={} bin={side_tag} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
                     now,
                     ctrl.phase,
                     ctrl.deposited,
@@ -367,31 +347,27 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     odom.omega,
                     action
                 );
-                if ctrl.phase == Phase::ChaseBall
-                    && (image.boxes.len() > 1 || action == HuntAction::Pick)
-                {
-                    if let Some(e) = ctrl.estimate {
-                        println!("TEN_AIM {now} cx={:.0} area={:.3}", e.cx, e.area);
-                    }
-                }
             }
             index += 1;
             car.check()?;
 
             match action {
-                HuntAction::Drive(l, r) => car.m.drive_scaled(l, r, ctrl.drive_scale(l, r)),
+                HuntAction::Drive(l, r) => {
+                    let scale = ctrl.drive_scale(l, r, odom.pose);
+                    car.m.drive_scaled(l, r, scale);
+                }
                 HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);
                     if held {
-                        let dest = ctrl.destination();
+                        let dest = ctrl.active_bin_goal();
                         println!(
-                            "TEN_ROUTE {} target={:?} range_mm={:.0} confirmed={}",
+                            "TEN_ROUTE {} side={:?} range_mm={:.0} confirmed={}",
                             us(start),
-                            ctrl.bin.kind,
+                            ctrl.active_bin_side(),
                             (dest - odom.pose.p).norm() * 1000.0,
-                            ctrl.bin.confirmed
+                            ctrl.bins.active_slot().confirmed
                         );
                     }
                     last_phase = ctrl.phase;
@@ -428,28 +404,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn carton_samples_exclude_floor_chair_red_and_ball() {
-        let n = 640 * 360;
-        let mut image = vec![0u8; 2 * n];
-        let mut grid = vec![0u8; n / 2];
-        let mut regions = Vec::new();
-        for (y, u, v, matched) in [
-            (118, 108, 138, true),
-            (58, 116, 135, true),
-            (176, 121, 130, false),
-            (201, 118, 128, false),
-            (76, 85, 255, false),
-            (214, 34, 126, false),
-        ] {
-            image[..n].fill(y);
-            image[n..n + n / 2].fill(u);
-            image[n + n / 2..].fill(v);
-            scan_carton(&image, &mut grid, 640, 360, &mut regions);
-            assert_eq!(!regions.is_empty(), matched);
-        }
-    }
 
     #[test]
     fn visual_kalman_preflight_accepts_valid_profile() {
