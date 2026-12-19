@@ -64,7 +64,7 @@ fn compact(
     scratch: &mut Vec<Node>,
     row: &mut [usize],
     y: usize,
-    best: &mut Node,
+    visit: &mut impl FnMut(Node),
 ) {
     for id in row.iter_mut() {
         *id = root(nodes, *id);
@@ -79,7 +79,7 @@ fn compact(
                 n.parent = scratch.len();
                 scratch.push(*n);
             } else {
-                best.keep_larger(*n);
+                visit(*n);
             }
         }
     }
@@ -93,12 +93,29 @@ pub(super) fn largest(
     width: usize,
     height: usize,
     min_area: i32,
+    is_target: impl FnMut(usize, usize) -> bool,
+) -> Option<BucketBox> {
+    visit_components(width, height, min_area, is_target, |_| {})
+}
+
+/// Emit each finished region once, retaining the original largest-region tie break.
+pub(super) fn visit_components(
+    width: usize,
+    height: usize,
+    min_area: i32,
     mut is_target: impl FnMut(usize, usize) -> bool,
+    mut emit: impl FnMut(BucketBox),
 ) -> Option<BucketBox> {
     let mut row = vec![0; width];
     let mut nodes = vec![Node::default()]; // label 0 is always the background
     let mut scratch = Vec::new();
     let mut best = Node::default();
+    let mut visit = |n: Node| {
+        if n.area >= min_area.max(1) {
+            best.keep_larger(n);
+            emit(n.bounds());
+        }
+    };
     for y in 0..height {
         let (mut left, mut start) = (0, 0);
         for (x, up) in row.iter_mut().enumerate() {
@@ -143,12 +160,12 @@ pub(super) fn largest(
         // At most ceil(width/2) labels can start on one row. This limits
         // memory to O(width), even for isolated single-pixel components.
         if nodes.len() > 2 * width {
-            compact(&mut nodes, &mut scratch, &mut row, y, &mut best);
+            compact(&mut nodes, &mut scratch, &mut row, y, &mut visit);
         }
     }
     for (i, n) in nodes.iter().enumerate().skip(1) {
         if n.parent == i {
-            best.keep_larger(*n);
+            visit(*n);
         }
     }
     (best.area >= min_area.max(1)).then(|| best.bounds())

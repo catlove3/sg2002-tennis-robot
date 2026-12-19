@@ -2,7 +2,7 @@
 //!
 //! Replaces the static table-driven route (`33133.csv`) with live YOLO ball
 //! detection, red-bucket segmentation, cumulative `GET_ENCODER` odometry, a
-//! world-frame multi-ball + bucket 2D Kalman map, and image-space Kalman
+//! multi-ball map with a fixed observed bucket, and image-space Kalman
 //! visual servoing (`hunt.rs`). Compatible with `race.toml`, `pilot.toml`,
 //! `pit.py`, and `--check` / `--probe` / `--look` / `--once-race`.
 #[path = "hunt.rs"]
@@ -13,7 +13,7 @@ use hunt::{EncoderOdom, HuntAction, HuntController, Phase, SensorFrame, TARGET_B
 use tennis_route::course::Rule;
 
 include!("release.rs");
-const _: (&str, f64, fn()) = (CHART, RPM, install);
+const _: (&str, f64, fn(), Rule) = (CHART, RPM, install, RULE);
 
 pub(super) fn preflight(t: Tune, cfg: Config) -> io::Result<()> {
     if cfg.motor.ppr == 0
@@ -154,17 +154,19 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
 }
 
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
-    println!(
-        "TEN_START field={FIELD} rule={RULE:?} mode=visual-kalman balls={TARGET_BALLS} bin_prior_mm=({},{})",
-        t.bin_forward_mm, t.bin_left_mm
-    );
+    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=auto-corner");
     preflight(t, cfg)?;
     let mut vision = Vision::open(t, start)?;
     let mut car = Car::open(t, cfg, start, true)?;
     println!("TRIAL_CLOCK unlimited");
 
     let run_result = (|| -> io::Result<(u32, u64)> {
-        home_arm(&mut car, cfg, t, (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)?;
+        home_arm(
+            &mut car,
+            cfg,
+            t,
+            (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64,
+        )?;
         let mut odom = EncoderOdom::new(t, cfg.motor.ppr);
         if let Ok((_, counts)) = car.m.counts() {
             odom.observe(us(start), counts);
@@ -187,13 +189,13 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 Ok((_, counts)) => odom.observe(now, counts),
                 Err(_) => (0.0, 0.0),
             };
-            let frame = SensorFrame {
+            let mut frame = SensorFrame {
                 stamp_us: image.stamp,
                 now_us: now,
                 w: image.w,
                 h: image.h,
                 balls: &image.boxes,
-                red: image.red,
+                red_regions: &vision.red_regions,
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
@@ -201,7 +203,17 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
-            let action = ctrl.step(frame);
+            let was_confirmed = ctrl.bin.confirmed;
+            let action = ctrl.step(&mut frame);
+            odom.pose = frame.pose;
+            if !was_confirmed && ctrl.bin.confirmed {
+                println!(
+                    "TEN_BIN_LOCK {} forward_mm={:.0} left_mm={:.0}",
+                    now,
+                    ctrl.bin.pos.x * 1000.0,
+                    ctrl.bin.pos.y * 1000.0
+                );
+            }
             let phase_changed = ctrl.phase != last_phase;
             if phase_changed {
                 if last_phase == Phase::PostDropBackoff && ctrl.phase == Phase::PostDropTurn {
@@ -236,7 +248,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 println!("TRACE_SAMPLED {} routine_frames_only", now);
             }
             if log_hunt_frame(index, phase_changed, action) {
-                let (cx, a) = image.red.map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
+                let (cx, a) = ctrl.bin.visible.map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
                 println!(
                     "H {} {:?} {}/{} n={} map={} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
                     now,

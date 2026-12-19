@@ -41,6 +41,7 @@ def prepare(out):
     replace(app / "Cargo.toml", 'lto = "thin"', 'lto = "thin"\nstrip = true\noverflow-checks = true')
     with (app / "src/bucket.rs").open("a") as dest:
         dest.write("\n" + (HERE / "grid.rs").read_text())
+    shutil.copy2(ROOT / "akars/src/bucket/components.rs", app / "src/bucket/components.rs")
     with (app / "src/robot.rs").open("a") as dest:
         dest.write("\npub mod prelim;\n")
     for name in ("prelim.rs", "plan.rs", "tests.rs", "settings.rs"):

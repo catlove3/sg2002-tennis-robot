@@ -120,6 +120,7 @@ struct Vision {
     model: YoloModel,
     frame: CameraFrame,
     grid: Vec<u8>,
+    red_regions: Vec<BucketResult>,
     t: Tune,
     start: Instant,
     dropped: u64,
@@ -250,6 +251,7 @@ impl Vision {
             model,
             frame: CameraFrame::default(),
             grid: vec![0; 320 * info.height as usize],
+            red_regions: Vec::new(),
             t,
             start,
             dropped: 0,
@@ -313,8 +315,9 @@ impl Vision {
             if returning || self.t.model == 0 {
                 bucket::scan_red(&self.frame.pixels, &mut self.grid, w, h)?;
             }
-            bucket::red_component(&self.grid, w, h, min_area)
+            bucket::red_components(&self.grid, w, h, min_area, &mut self.red_regions)
         } else {
+            self.red_regions.clear();
             None
         };
         let red_us = us(self.start) - b;

@@ -74,7 +74,9 @@ fn calibrated_grid_area_is_in_camera_coordinates() {
     for y in 100..200 {
         mask[320 * y + 100..320 * y + 200].fill(1);
     }
-    let b = bucket::red_component(&mask, 640, 360, 1000).unwrap();
+    let mut regions = Vec::new();
+    let b = bucket::red_components(&mask, 640, 360, 1000, &mut regions).unwrap();
+    assert_eq!(regions, [b]);
     assert_eq!((b.cx, b.cy, b.w, b.h), (300, 150, 200, 100));
     assert!((b.area_ratio - 20_000. / 230_400.).abs() < 1e-6);
 }
