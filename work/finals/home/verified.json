@@ -1,0 +1,80 @@
+{
+  "base_commit": "a2ca6517570818c576a6690dcb96f66f06e025f0",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "ef7efeb6c0dd4db4f66f375d0e7d8beed39791aa087401decfb4cc8f64e211b9",
+  "host_tests": {
+    "core": 136,
+    "app": 192,
+    "uart": 3,
+    "fastboot": 28
+  },
+  "previous_trial": {
+    "id": 41,
+    "code_commit": "6f14e86f6b72995eedb07ff2d73fbec3512b9bd7",
+    "app_sha256": "dd7c69b4cb564a345ae59cceeea26413f73808db83d918fccaa394ac021daaa0",
+    "log_bytes": 337905,
+    "log_sha256": "e0c01f459a43f2a3c0bce1af98d76d41f77a3d65d6b4b39e0edd837425fa85d3",
+    "zero_bytes": 448,
+    "finished": false,
+    "last_record_s": 215.686376,
+    "elapsed_s": null,
+    "first_drive_s": 1.970809,
+    "pick_attempts": 12,
+    "held": 8,
+    "missed": 4,
+    "opens": 7,
+    "verified_deposits": null,
+    "return_brake_actions": 0,
+    "first_return_creep_frames": 146,
+    "seek_after_fourth": {
+      "from_s": 86.62,
+      "to_s": 90.66,
+      "no_ball_frames": 68,
+      "forward_frames": 58,
+      "red_frames": 65
+    },
+    "sixth_return": {
+      "held_s": 127.149926,
+      "first_red_s": 144.08,
+      "open_s": 150.104087
+    }
+  },
+  "crowded_first_pick": {
+    "scenarios": 80,
+    "first_pick": 80,
+    "aligned": 80,
+    "too_close": 0,
+    "middle": 0,
+    "pivot_reversals": 0,
+    "worst_ms": 1900,
+    "simulated_contacts": false
+  },
+  "ten_ball_simulation": {
+    "right_bucket": true,
+    "scenarios": 40,
+    "default_completed": 40,
+    "default_deposited": 400,
+    "default_median_s": 175.1,
+    "card_profile_completed": 40,
+    "card_profile_deposited": 400,
+    "card_profile_median_s": 123.4,
+    "card_tuning_sha256": "922b93d64372e4e2eaa25225d14aca65d67cc024ba8dae4e9d336087734c658a",
+    "previous_card_profile_median_s": 123.4,
+    "esp32_ideal_previous_median_s": 168.2,
+    "esp32_ideal_new_median_s": 156.0,
+    "esp32_ideal_previous_completed": 40,
+    "esp32_ideal_new_completed": 40,
+    "previous_completed": 40,
+    "simulated_grab_ms": 2100,
+    "simulated_release_ms": 700
+  },
+  "qemu_c906": {
+    "trial": "boot-00000042",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=start-right",
+    "mode": "auto",
+    "config_check": 0,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}
