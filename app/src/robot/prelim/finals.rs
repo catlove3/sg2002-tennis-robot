@@ -45,13 +45,28 @@ fn read_joints(car: &mut Car, cfg: Config) -> Option<[f32; 3]> {
     angles(cfg, raw)
 }
 
+// The launcher redirects stdout to race.log. StarryOS writes a cached
+// file and its ext4 metadata on fsync. No file is reopened or truncated.
+fn sync_race_log() {
+    // SAFETY: fsync uses an integer descriptor and borrows no Rust memory.
+    unsafe {
+        libc::fsync(libc::STDOUT_FILENO);
+    }
+}
+
+fn wait_arm(car: &Car, ms: u64) -> io::Result<()> {
+    let start = Instant::now();
+    sync_race_log();
+    car.wait(ms.saturating_sub(start.elapsed().as_millis() as u64))
+}
+
 fn home_arm(car: &mut Car, cfg: Config, t: Tune, wait_ms: u64) -> io::Result<()> {
     let a = cfg.arm;
     let arm = car.arm()?;
     arm.set_angle(0, a.servo0_ready, t.lift_ms);
     arm.set_angle(1, a.servo1_ready, t.lift_ms);
     arm.set_angle(2, a.id2_angle_open, t.open_ms);
-    car.wait(wait_ms)?;
+    wait_arm(car, wait_ms)?;
     let target = [a.servo0_ready, a.servo1_ready, a.id2_angle_open];
     if let Some(actual) = read_joints(car, cfg) {
         println!("TEN_HOME target={target:?} actual={actual:?}");
@@ -103,19 +118,20 @@ fn execute_pick(
         arm.set_angle(0, a.servo0_grab, t.down_ms);
         arm.set_angle(1, a.servo1_grab, t.down_ms);
     }
-    car.wait((t.down_ms + t.pad_ms) as u64)?;
+    wait_arm(car, (t.down_ms + t.pad_ms) as u64)?;
     println!("CLOSE {}", us(start));
     car.arm()?.set_angle(2, a.id2_angle_close, t.close_ms);
-    car.wait((t.close_ms + t.pad_ms) as u64)?;
+    wait_arm(car, (t.close_ms + t.pad_ms) as u64)?;
     println!("LIFT {}", us(start));
     {
         let arm = car.arm()?;
         arm.set_angle(0, a.servo0_lift, t.lift_ms);
         arm.set_angle(1, a.servo1_lift, t.lift_ms);
     }
-    car.wait((t.lift_ms + t.pad_ms) as u64)?;
+    wait_arm(car, (t.lift_ms + t.pad_ms) as u64)?;
     let grip = crate::arm::verified_grip(car.arm()?.query_position(2), &a);
     println!("TEN_GRIP {} {grip:?}", us(start));
+    sync_race_log();
     let held = matches!(grip, crate::arm::GrabVerdict::Held { .. });
     if !held {
         home_arm(car, cfg, t, (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)?;
@@ -139,7 +155,7 @@ fn execute_release(
     // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
     // lift pose so bending toward servo1_ready never sweeps into the bucket rim.
     car.arm()?.set_angle(2, cfg.arm.id2_angle_open, t.open_ms);
-    car.wait((t.open_ms + t.pad_ms) as u64)?;
+    wait_arm(car, (t.open_ms + t.pad_ms) as u64)?;
     println!(
         "RELEASE_CYCLE {} ten={} verify_bottom_impact_in_video",
         us(start),
@@ -161,6 +177,7 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
 
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=start-right");
+    sync_race_log();
     preflight(t, cfg)?;
     let mut vision = Vision::open(t, start)?;
     let mut car = Car::open(t, cfg, start, true)?;
@@ -279,13 +296,23 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     odom.omega,
                     action
                 );
+                if ctrl.phase == Phase::ChaseBall && image.boxes.len() > 1 {
+                    if let Some(e) = ctrl.estimate {
+                        println!("TEN_AIM {now} cx={:.0} area={:.3}", e.cx, e.area);
+                    }
+                }
             }
             index += 1;
             car.check()?;
 
             match action {
                 HuntAction::Drive(l, r) => car.m.drive(l, r),
-                HuntAction::Brake => car.brake()?,
+                HuntAction::Brake => {
+                    car.brake()?;
+                    if ctrl.phase == Phase::ChaseBall && image.boxes.len() > 1 {
+                        sync_race_log();
+                    }
+                }
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);

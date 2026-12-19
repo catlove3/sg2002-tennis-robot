@@ -1,0 +1,34 @@
+# R09. 7/4/2 = B08 raw, 0 = original v4. Speeds are akars inputs, not rpm.
+model = 7
+score_milli = 500
+far = 100
+mid = 94
+near = 36
+aim_px = 0
+center_px = 16
+grab_milli = 340
+# Legacy limit used by the single-ball approach only.
+max_milli = 375
+lead_ms = 45
+# Preserve the individually calibrated turn speed and count in pilot.toml.
+turn_ms = 300
+gap_ms = 100
+# Timings are per commanded servo move. Pad is added after each move.
+down_ms = 750
+close_ms = 550
+lift_ms = 700
+open_ms = 400
+pad_ms = 40
+# Ten-ball mode estimates the start-right bucket and ignores X and Y offsets.
+bin_left_mm = 240
+bin_forward_mm = 0
+wheel_mm = 62
+track_mm = 175
+yaw_percent = 100
+return_turn = 60
+search = 35
+carry = 100
+creep = 32
+bin_aim_px = 0
+bin_brake_milli = 500
+deposit_milli = 900
