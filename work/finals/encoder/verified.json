@@ -1,0 +1,21 @@
+{
+  "job": 43983,
+  "base_commit": "03ffbf1d01760a42970811521d842ce918c27928",
+  "source_sha256": "c17073d532969a779aee4fc0027946c91f7c25fa2701c8444c3e49ed9f1771e9",
+  "host_tests": {
+    "core": 136,
+    "app": 183,
+    "uart": 10
+  },
+  "c906_tests": {
+    "core": 136,
+    "finals": 14
+  },
+  "encoder_tests": [
+    "ten_paired_encoder_payload",
+    "encoder_recovers_once_only_across_a_valid_status_reply"
+  ],
+  "route": "33133.csv",
+  "rule": "Left",
+  "field": 1
+}
