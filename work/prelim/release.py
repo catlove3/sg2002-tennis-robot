@@ -1,5 +1,4 @@
 """Signed updates of the paired controller. Does not start a trial."""
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pit import CARD, HERE, require, sha
 import re
 import os
@@ -9,6 +8,8 @@ KEY = CARD / "prelim-signing.key"
 
 
 def private_key(create=False):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     if create and not KEY.exists():
         fd = os.open(KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as out:

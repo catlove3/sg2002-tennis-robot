@@ -215,7 +215,8 @@ class PitTests(unittest.TestCase):
     def test_signed_update_is_forward_only_and_does_not_start(self):
         from unittest.mock import patch
         import release
-        signing = release.Ed25519PrivateKey.generate()
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        signing = Ed25519PrivateKey.generate()
         class App:
             rev = 10
             image = b"old"

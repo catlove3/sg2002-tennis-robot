@@ -3,9 +3,29 @@ param([ValidateSet('panel','updatepanel','status','check','preview','test','fiel
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8
 $wsl=Join-Path $env:WINDIR 'System32\wsl.exe'
-$base=(& $wsl -d Ubuntu --exec /usr/bin/printenv HOME).Trim()
-if($LASTEXITCODE -ne 0 -or $base -notmatch '^/home/[a-zA-Z0-9._-]+$'){throw 'Cannot locate Ubuntu.'}
-$client="$base/os/phase2/work/prelim/pit.py"
+# Select the client once, before any request. Never retry a motion command.
+$windowsPython=$null
+$base=$null
+try {
+    $ErrorActionPreference='Continue'
+    $lines=@(& $wsl -d Ubuntu --cd / --exec /usr/bin/printenv HOME 2>$null)
+    if($LASTEXITCODE -eq 0) {
+        $homes=@($lines | Where-Object { $_ -match '^/home/[a-zA-Z0-9._-]+$' })
+        if($homes.Count -eq 1){$base=$homes[0]}
+    }
+} finally { $ErrorActionPreference='Stop' }
+if($base) {
+    $client="$base/os/phase2/work/prelim/pit.py"
+} else {
+    $windowsPython=Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'
+    $login=Split-Path $env:USERPROFILE -Leaf
+    $client="\\wsl.localhost\Ubuntu\home\$login\os\phase2\work\prelim\pit.py"
+    if(-not (Test-Path -LiteralPath $windowsPython -PathType Leaf) -or
+       -not (Test-Path -LiteralPath $client -PathType Leaf)) {
+        throw '无法启动 Ubuntu，备用 Windows Python 或小车程序也不可用。请检查 Ubuntu 共享目录。'
+    }
+    Write-Host '已改用 Windows Python 运行小车控制，沿用原配对。'
+}
 $ap='PicoClaw-Car'
 function Write-LinkEvent([string]$message) {
     $line=(Get-Date -Format 'HH:mm:ss')+' '+$message
@@ -14,13 +34,21 @@ function Write-LinkEvent([string]$message) {
 }
 function Invoke-Pico([string]$op) {
     if ($op -in 'run-now','approach-now') {
-        & $wsl -d Ubuntu --exec /usr/bin/python3 -u -B $client $op | Out-Host
+        if ($windowsPython) {
+            & $windowsPython -E -s -X utf8 -u -B $client $op | Out-Host
+        } else {
+            & $wsl -d Ubuntu --exec /usr/bin/python3 -u -B $client $op | Out-Host
+        }
     } elseif ($op -in 'sync','status') {
         # Only these read-only requests may be retried during startup.
         $saved=$ErrorActionPreference
         try {
             $ErrorActionPreference='Continue'
-            $lines=@(& $wsl -d Ubuntu --exec /usr/bin/timeout 12s /usr/bin/python3 -u -B $client $op 2>&1)
+            if ($windowsPython) {
+                $lines=@(& $windowsPython -E -s -X utf8 -u -B $client $op 2>&1)
+            } else {
+                $lines=@(& $wsl -d Ubuntu --exec /usr/bin/timeout 12s /usr/bin/python3 -u -B $client $op 2>&1)
+            }
             $code=$LASTEXITCODE
         } finally { $ErrorActionPreference=$saved }
         if ($code -eq 0) {
@@ -30,12 +58,18 @@ function Invoke-Pico([string]$op) {
         $detail=$lines -join ' '
         if ($op -eq 'status') {
             $script:statusDetail=$detail
-            $script:waitingForService=$detail -match '\[Errno (111|101)\]'
+            $script:waitingForService=$detail -match '\[(Errno (111|101)|WinError (10061|10051|10065))\]'
             if(-not $script:waitingForService){$lines | Out-Host}
         } else {
             $script:syncFailure=Get-PicoSyncFailure $code $detail
         }
         return $false
+    } elseif ($windowsPython) {
+        if ($op -eq 'update') {
+            Write-Host '备用模式不支持更新程序。已保留卡上的版本。'
+            return $false
+        }
+        & $windowsPython -E -s -X utf8 -u -B $client $op | Out-Host
     } else {
         & $wsl -d Ubuntu --exec /usr/bin/timeout 150s /usr/bin/python3 -u -B $client $op | Out-Host
     }

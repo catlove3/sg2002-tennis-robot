@@ -161,7 +161,7 @@ def summary(text):
 def archive(folder, key, data):
     path = folder / (key + ".toml")
     if not path.exists():
-        with path.open("x") as out:
+        with path.open("x", encoding="utf-8", newline="") as out:
             out.write(data)
     require(path.read_text() == data and sha(path.read_bytes()) == key, "配置存档不一致")
 
@@ -243,7 +243,7 @@ def run(action, c, data, folder, trial):
         text = c.request({"probe": "U", "look": "O"}[action], key)
         ok = text.startswith("exit=0\n")
     log = folder / f"{trial}-{action}.log"
-    with log.open("x") as fp:
+    with log.open("x", encoding="utf-8", newline="") as fp:
         fp.write(text)
     print(log)
     summary(text)
