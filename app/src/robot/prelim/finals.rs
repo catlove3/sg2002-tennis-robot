@@ -76,8 +76,7 @@ fn home_arm(car: &mut Car, cfg: Config, t: Tune, wait_ms: u64) -> io::Result<()>
     Ok(())
 }
 
-fn settle_wheels(car: &mut Car, odom: &mut EncoderOdom, start: Instant) -> io::Result<()> {
-    car.brake()?;
+fn wait_for_stop(car: &mut Car, odom: &mut EncoderOdom, start: Instant) -> io::Result<()> {
     for _ in 0..6 {
         car.wait(20)?;
         if let Ok((_, counts)) = car.m.counts() {
@@ -97,14 +96,14 @@ fn execute_pick(
     t: Tune,
     start: Instant,
 ) -> io::Result<bool> {
-    settle_wheels(car, odom, start)?;
+    wait_for_stop(car, odom, start)?;
     let g = cfg.grab;
     let a = cfg.arm;
     let (l, r) = super::super::grab_turn_wheels(g.grab_turn_speed, g.grab_turn_direction);
     for _ in 0..g.grab_turn_count {
         car.pulse(l, r, g.grab_turn_ms, g.grab_turn_gap_ms)?;
     }
-    settle_wheels(car, odom, start)?;
+    wait_for_stop(car, odom, start)?;
     println!(
         "REACH {} x={:.0} y={:.0} yaw={:.1}",
         us(start),
@@ -152,7 +151,6 @@ fn execute_release(
     start: Instant,
     deposited_after: u32,
 ) -> io::Result<()> {
-    car.brake()?;
     println!("OPEN {}", us(start));
     // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
     // lift pose so bending toward servo1_ready never sweeps into the bucket rim.
@@ -230,6 +228,13 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             let was_confirmed = ctrl.bin.confirmed;
             let previous_via = ctrl.via;
             let action = ctrl.step(&mut frame);
+            // Send the brake before writing a frame or phase change to the card.
+            if matches!(
+                action,
+                HuntAction::Brake | HuntAction::Pick | HuntAction::Release
+            ) {
+                car.brake()?;
+            }
             if let Some(wp) = ctrl.via.filter(|_| previous_via.is_none()) {
                 println!(
                     "TEN_VIA {now} x_mm={:.0} y_mm={:.0}",
@@ -254,7 +259,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                         .take()
                         .is_some_and(|dp| (odom.pose.p - dp).norm() >= 0.10)
                     {
-                        settle_wheels(&mut car, &mut odom, start)?;
+                        wait_for_stop(&mut car, &mut odom, start)?;
                         home_arm(&mut car, cfg, t, (t.lift_ms + t.pad_ms) as u64)?;
                         if let Ok((_, counts)) = car.m.counts() {
                             odom.sync_stationary(us(start), counts);
@@ -311,7 +316,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 
             match action {
                 HuntAction::Drive(l, r) => car.m.drive_scaled(l, r, ctrl.drive_scale(l, r)),
-                HuntAction::Brake => car.brake()?,
+                HuntAction::Brake => {}
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);

@@ -35,6 +35,9 @@ const BALL_CLEARANCE_M: f64 = 0.29;
 const DROP_REACH_M: f64 = 0.300;
 const BIN_RANGE_AT_FULL_AREA_M: f64 = 0.28;
 const COAST_S: f64 = 0.085;
+// Trial 40 travelled another 78 mm from 0.47 m/s before lowering.
+const BRAKE_M_S2: f64 = 1.4;
+const FINAL_APPROACH_M_S: f64 = 0.14;
 // ESP32 setMotorSpeed takes an integer percentage of a 150 rpm setpoint.
 const FULL_RPM: i32 = 150;
 const OUTBOUND_RPM: i32 = 125;
@@ -1494,11 +1497,22 @@ impl HuntController {
         let close = self.cfg.grab.grab_area;
         let c = self.cfg.chassis;
 
-        // Depth is proportional to 1/sqrt(area). Trial 38 advanced 11 mm
-        // at 0.12 m/s after issuing Pick. Schedule the brake for the
-        // calibrated contact distance, using this frame and wheel speed.
-        let depth_at_grab = fx * BALL_DIAMETER_M / f64::from(frame_area * close).sqrt();
-        let coast_m = v.speed.max(0.0) * COAST_S;
+        // Schedule braking for the start of the slow approach. At racing
+        // speed a lower drive request alone still carried the car into the ball.
+        let depth = |size: f32| fx * BALL_DIAMETER_M / f64::from(frame_area * size).sqrt();
+        let crawl_depth = depth(c.chase_mid_area);
+        let speed = v.speed.max(0.0);
+        let braking_m = (speed * speed - FINAL_APPROACH_M_S.powi(2)) / (2.0 * BRAKE_M_S2);
+        if speed > FINAL_APPROACH_M_S
+            && depth(area) - crawl_depth <= speed * f64::from(ahead) + braking_m
+        {
+            return HuntAction::Brake;
+        }
+
+        // Use a fresh observation after deceleration. Trial 38 rolled 11 mm
+        // at 0.12 m/s between the final Pick command and lowering the arm.
+        let depth_at_grab = depth(close);
+        let coast_m = speed * COAST_S;
         let brake_area = close / (1.0 + coast_m / depth_at_grab).powi(2) as f32;
         if centered && area >= brake_area {
             return HuntAction::Pick;
@@ -1519,10 +1533,9 @@ impl HuntController {
         let speed = if size < c.chase_far_area {
             self.t.far
         } else if size < c.chase_mid_area {
-            // Blend into the final crawl over the last half of the mid band.
-            let span = (c.chase_mid_area - c.chase_far_area) * 0.5;
-            let fraction = ((c.chase_mid_area - size) / span).min(1.0);
-            self.t.near + ((self.t.mid - self.t.near) as f32 * fraction).round() as i32
+            // Taper over the whole physical distance between the two bands.
+            let fraction = (depth(size) - crawl_depth) / (depth(c.chase_far_area) - crawl_depth);
+            self.t.near + (f64::from(self.t.mid - self.t.near) * fraction).round() as i32
         } else {
             self.t.near
         };
@@ -2305,7 +2318,7 @@ deposit_milli = 850
         let mut cfg = t.apply(Config::default());
         cfg.chassis.chase_far_area = 0.03;
         cfg.chassis.chase_mid_area = 0.12;
-        let speeds = [0.05, 0.09, 0.11, 0.125].map(|area: f32| {
+        let speeds = [0.0301, 0.05, 0.09, 0.11, 0.125].map(|area: f32| {
             let mut ctrl = HuntController::new(t, cfg, 10);
             let boxes = [ball(320.0, (area * 640.0 * 360.0).sqrt())];
             let mut frame = bin_frame(Pose::default(), &[]);
@@ -2317,8 +2330,102 @@ deposit_milli = 850
             l
         });
         assert_eq!(speeds[0], 94);
-        assert_eq!(speeds[3], 32);
+        assert_eq!(speeds[1], 66);
+        assert_eq!(speeds[4], 32);
         assert!(speeds.windows(2).all(|p| p[0] > p[1]));
+    }
+
+    #[test]
+    fn trial_40_brake_before_pivot_or_pick_at_speed() {
+        let (mut t, _) = test_tune_and_cfg(0, 240);
+        t.grab_milli = 340;
+        t.center_px = 16;
+        let mut cfg = t.apply(Config::default());
+        cfg.chassis.chase_mid_area = 0.12;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        // Reconstruct boxes from the logged centroid and filtered area.
+        for (cx, area, speed) in [
+            (283.0, 0.068_f32, 0.52),
+            (314.0, 0.265, 0.43),
+            (324.0, 0.228, 0.47),
+            (293.0, 0.457, 0.25),
+            (302.0, 0.540, 0.18),
+        ] {
+            let boxes = [ball(cx, (area * 640.0 * 360.0).sqrt())];
+            let mut frame = bin_frame(Pose::default(), &[]);
+            frame.speed = speed;
+            frame.balls = &boxes;
+            assert_eq!(ctrl.step(&mut frame), HuntAction::Brake);
+        }
+        let boxes = [ball(315.0, (0.316_f32 * 640.0 * 360.0).sqrt())];
+        let mut frame = bin_frame(Pose::default(), &[]);
+        frame.speed = 0.07;
+        frame.balls = &boxes;
+        assert_eq!(ctrl.step(&mut frame), HuntAction::Pick);
+    }
+
+    #[test]
+    fn trial_40_fast_approach_with_inertia_and_frame_delay() {
+        let (mut t, _) = test_tune_and_cfg(0, 240);
+        t.grab_milli = 340;
+        t.far = 100;
+        t.mid = 94;
+        t.near = 32;
+        let mut cfg = t.apply(Config::default());
+        cfg.chassis.chase_far_area = 0.03;
+        cfg.chassis.chase_mid_area = 0.12;
+        cfg.motor.speed_scale = 50;
+        let grab = FX_640 * BALL_DIAMETER_M / (640.0_f64 * 360.0 * 0.34).sqrt();
+        let mut worst_mm = 0.0_f64;
+        for initial in [0.43, 0.47, 0.52, 0.55] {
+            for dt in [0.046, 0.060, 0.083] {
+                let mut ctrl = HuntController::new(t, cfg, 10);
+                let mut gap = 0.38;
+                let mut speed = initial;
+                let mut estimate = speed;
+                let mut picked = false;
+                for i in 0..100 {
+                    let depth = grab + gap + speed * 0.030;
+                    let boxes = [ball(320.0, (FX_640 * BALL_DIAMETER_M / depth) as f32)];
+                    let mut v = bin_frame(Pose::default(), &[]);
+                    v.now_us += (i as f64 * dt * 1e6) as u64;
+                    v.stamp_us = v.now_us - 30_000;
+                    v.speed = estimate;
+                    v.balls = &boxes;
+                    let next = match ctrl.step(&mut v) {
+                        HuntAction::Pick => {
+                            let error_mm = (gap - speed * 0.085).abs() * 1000.0;
+                            worst_mm = worst_mm.max(error_mm);
+                            assert!(
+                                speed <= 0.14 && error_mm < 15.0,
+                                "{initial} {dt} {speed} {gap}"
+                            );
+                            picked = true;
+                            break;
+                        }
+                        HuntAction::Brake => (speed - 1.4 * dt).max(0.0),
+                        HuntAction::Drive(l, r) => {
+                            assert_eq!(l, r);
+                            // Card observations at 23, 50 and 83 percent.
+                            let pct =
+                                f64::from(crate::motor::wheel_pwm(l, 22, ctrl.drive_scale(l, r)));
+                            let target = if pct < 50.0 {
+                                0.07 + (pct - 23.0) * 0.24 / 27.0
+                            } else {
+                                0.31 + (pct - 50.0) * 0.21 / 33.0
+                            };
+                            target.clamp(speed - 0.7 * dt, speed + 1.0 * dt)
+                        }
+                        _ => unreachable!(),
+                    };
+                    gap -= 0.5 * (speed + next) * dt;
+                    estimate = 0.55 * estimate + 0.45 * (speed + next) * 0.5;
+                    speed = next;
+                }
+                assert!(picked, "{initial} {dt}");
+            }
+        }
+        println!("BRAKE_APPROACH picks=12/12 worst_mm={worst_mm:.1}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 12 月 19 日 · AKA-00 十球实车程序
 
-**当前原卡为 B 上电自动跑**　[第 39 轮后的直道提速版](course/README.md) `07682be29436`。去程直道目标 125 转/分，返程直道满量程，近桶失去红桶时按原桶位转头寻找。运行期间没有无线控制。[写卡回执](course/install.json) · [上一版](lock/README.md)
+**当前原卡为 B 上电自动跑**　[第 40 轮后的追球制动版](brake/README.md) `dd7c69b4cb56`。追球中段按距离降速，结合车速和画面延迟提前制动。原卡运行日志已备份并清零，运行期间没有无线控制。[写卡回执](brake/install.json) · [上一版](course/README.md)
 
 **第 32 轮后**　[自动定位左上或右上单桶](corner/README.md)，程序摘要 `d888680ca77e`，已完整回读。保留 **M 待机** 和第 32 轮记录。每次发车重新估计桶心，本轮十球共用一个坐标。日志以 `TEN_BIN_LOCK` 标出锁定位置。[装卡回执](corner/install.json) · [本机测试](corner/verified.json)
 
