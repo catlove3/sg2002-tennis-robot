@@ -164,7 +164,7 @@ mod tests {
         for live in [fix(centre, near, 0.003), fix(centre, centre, 0.015)] {
             let mut gate = Window::default();
             let mut passed = false;
-            for i in 1..=3 {
+            for i in 1..=4 {
                 let t = i as f64 * 0.05;
                 gate.advance(t).unwrap();
                 if matches!(gate.filtered_jaw(live, t, Options::example(), 0.), Decision::Pass) {

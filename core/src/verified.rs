@@ -345,8 +345,7 @@ impl Window {
         if self.hits == 1 {
             self.since = Some(exposure)
         }
-        let needed = if span_s <= 0. { 2 } else { 4 };
-        if self.hits < needed || (span_s > 0. && !self.since.is_some_and(|t| exposure - t >= span_s - 1e-9)) {
+        if self.hits < 4 || (span_s > 0. && !self.since.is_some_and(|t| exposure - t >= span_s - 1e-9)) {
             return Decision::Wait;
         }
         let count = self.hits.min(4);
@@ -526,11 +525,11 @@ impl<B: Backend> Driver<'_, B> {
         }
         let go = if self.plant.predictive_vision() {
             let at_stop = self.model.stopped_pose(self.state.pose());
-            let forward = ((mark - at_stop.p).rotated(-at_stop.yaw).x - crate::GRIP).clamp(0., 0.140);
+            let forward = ((mark - at_stop.p).rotated(-at_stop.yaw).x - crate::GRIP).clamp(0., 0.105);
             self.cal
-                .pulse(self.state.compensated(forward, false), false)?
+                .pulse(self.state.compensated(forward, false).min(0.115), false)?
         } else if go.settled_metres > 0. {
-            self.cal.pulse(go.settled_metres.min(0.140), false)?
+            self.cal.pulse(go.settled_metres.min(0.115), false)?
         } else {
             return Ok(());
         };
@@ -543,7 +542,7 @@ impl<B: Backend> Driver<'_, B> {
         self.wait_slow()?;
         if self.guarded {
             if let Some(yaw) = adaptive::feed_turn(self.state.pose().predict(mark))? {
-                let turn = self.cal.pulse(0.5 * self.cal.track() * yaw, true)?;
+                let turn = self.cal.pulse((0.5 * self.cal.track() * yaw).clamp(-0.115, 0.115), true)?;
                 self.pulse(turn, true, 8500 + stage, settle)?;
                 self.wait_slow()?;
             }
@@ -576,6 +575,7 @@ impl<B: Backend> Driver<'_, B> {
         };
         let mut gate = Window::default();
         let mut tries = 0;
+        let mut recent_frames = 0u8;
         let mut elapsed = 0.;
         let mut total = 0.;
         let mut loss = adaptive::Missing::default();
@@ -608,6 +608,7 @@ impl<B: Backend> Driver<'_, B> {
             let stationary = self.model.measured_max()? <= 0.007;
             let camera_pose = self.state.pose();
             let obs = self.plant.readout(leg.kind, key)?;
+            recent_frames = recent_frames.saturating_add(1);
             let ev = obs.evidence;
             self.report.terminal_images += 1;
             ev.frame
@@ -926,6 +927,7 @@ impl<B: Backend> Driver<'_, B> {
                         }
                         self.report.corrections += 1;
                         tries += 1;
+                        recent_frames = 0;
                         gate = Window::default();
                         loss = adaptive::Missing::default();
                         elapsed = 0.;
@@ -967,7 +969,7 @@ impl<B: Backend> Driver<'_, B> {
                 Decision::Adjust(z) => {
                     if tries >= opt.trim_limit.max(3)
                         || (!tracked_view && elapsed < 0.390)
-                        || limit.saturating_sub(j) <= 2
+                        || limit.saturating_sub(j) <= 4
                     {
                         continue;
                     }
@@ -987,16 +989,17 @@ impl<B: Backend> Driver<'_, B> {
                     }
                     self.report.corrections += 1;
                     tries += 1;
+                    recent_frames = 0;
                     loss = adaptive::Missing::default();
                     gate = Window::default();
                     elapsed = 0.;
                 }
             }
-            if total >= 2.5 {
+            if total >= 2.5 && recent_frames >= 4 {
                 break;
             }
         }
-        if ahead > 0. && leg.kind == Kind::Ball && gate.hits > 0 {
+        if ahead > 0. && leg.kind == Kind::Ball && recent_frames >= 4 && gate.hits > 0 {
             self.feed(&gate, leg.stage() as u32)?;
         }
         let allowance = if leg.kind == Kind::Bin { 0.45 } else { 0.60 };
