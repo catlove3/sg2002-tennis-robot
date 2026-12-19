@@ -27,8 +27,32 @@ fn read_counts(
 
 impl Motor {
     pub(crate) fn counts(&mut self) -> io::Result<(Instant, [i32; 2])> {
-        let start = Instant::now();
-        let pair = read_counts(start, |cmd, reply, deadline| {
+        match self.count_exchange() {
+            Ok(pair) => return Ok(pair),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut && !self.faulted()
+                && !crate::robot::stop_requested() => {}
+            Err(err) => {
+                self.trip(GET_ENCODER, err);
+                return Err(io::Error::other("invalid GET_ENCODER"));
+            }
+        }
+        // Both brake ACKs separate old bytes from the stationary query.
+        // Never replay a drive command, invent counts, or clear a link fault.
+        self.brake();
+        if self.faulted() || crate::robot::stop_requested() {
+            return Err(io::Error::other("encoder recovery brake failed"));
+        }
+        let fresh = self.count_exchange();
+        if let Err(err) = fresh {
+            self.trip(GET_ENCODER, err);
+            return Err(io::Error::other("encoder unavailable after brake"));
+        }
+        println!("TEN_ENCODER_RESUMED after_brake");
+        fresh
+    }
+
+    fn count_exchange(&mut self) -> io::Result<(Instant, [i32; 2])> {
+        read_counts(Instant::now(), |cmd, reply, deadline| {
             if !self.supervised_ack() || self.faulted() || crate::robot::stop_requested() {
                 return Err(io::Error::other("encoder link inactive"));
             }
@@ -41,14 +65,7 @@ impl Motor {
             }
             let port = self.port.as_ref().ok_or_else(|| io::Error::other("encoder port"))?;
             protocol::wait_for(port, cmd, reply, deadline)
-        });
-        match pair {
-            Ok(valid) => Ok(valid),
-            Err(e) => {
-                self.trip(GET_ENCODER, e);
-                Err(io::Error::other("invalid or missing GET_ENCODER"))
-            }
-        }
+        })
     }
 }
 

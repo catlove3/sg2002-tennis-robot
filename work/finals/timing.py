@@ -16,7 +16,7 @@ from release import version  # noqa: E402
 from boot_times import display, parse  # noqa: E402
 
 # Pin the installed controller independently of future candidate builds.
-TARGET = "a3400fded01f8e75bad428b1269af4e3f277bf00fdfbf83cf5380a061c5aab25"
+TARGET = "01270b5be78b750d3cf6ea7bba3e212c6fd30e6b3a68d67edcca08491f6f8508"
 LOGS = CARD / "r09-trials"
 
 

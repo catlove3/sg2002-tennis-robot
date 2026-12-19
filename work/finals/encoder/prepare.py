@@ -63,8 +63,38 @@ def patch(dest):
     replace(adapter, "        let mut retry = camera_retry(stopped_for_capture(self.braked, boundary), elapsed);",
             """        let still = stopped_for_capture(self.braked, boundary);
         let mut retry = camera_retry(still, elapsed);""")
-    replace(adapter, "if us(start).saturating_sub(last) >= 18_000 {",
-            "if !still && us(start).saturating_sub(last) >= 18_000 {")
+    # During a UVC request the only writer allowed on the ESP32 port is
+    # the timeout brake. Bound the observation with two real counter reads.
+    source = adapter.read_text()
+    first = source.index("        // CVI stays on this thread.")
+    last = source.index("            let get = (|| -> io::Result<Image>", first)
+    adapter.write_text(source[:first] + """        let moving = !self.braked;
+        let image = thread::scope(|s| -> Result<_> {
+            let timer = s.spawn(|| -> Result<()> {
+                while !done.load(Ordering::Acquire) {
+                    let budget = if moving || gap.load(Ordering::Acquire) {
+                        GAP_US
+                    } else {
+                        VIEW_TIMEOUT_US
+                    };
+                    if elapsed() >= budget || stop_requested() {
+                        m.brake();
+                        return Err(Fault::Deadline);
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Ok(())
+            });
+""" + source[last:])
+    replace(adapter, "let hist = reader.join()", "timer.join()")
+    replace(adapter, "Ok((get.map_err(transport)?, hist))", "get.map_err(transport)")
+    replace(adapter, "fn snapshot(m: &mut Motor,", "#[track_caller]\nfn snapshot(m: &mut Motor,")
+    replace(adapter, "fn reading(m: &mut Motor,", "#[track_caller]\nfn reading(m: &mut Motor,")
+    replace(adapter, "    let (stamp, raw) = m.counts().map_err(transport)?;",
+            """    let site = std::panic::Location::caller();
+    let (stamp, raw) = m.counts().inspect_err(|e| {
+        eprintln!("TEN_COUNTER_ERROR line={} elapsed_us={} {e}", site.line(), us(start) - begin);
+    }).map_err(transport)?;""")
     replace(adapter, "            match reg.poll(r)? {",
             """            match reg.poll(r).inspect_err(|fault| {
                 eprintln!("TEN_POLL {fault:?} sample={r:?}");
@@ -75,10 +105,11 @@ def patch(dest):
         }
         self.history = samples;""")
     replace(adapter, "        let end = reading(m, start, samples.last().copied().or(Some(boundary.latest)))?;",
-            """        let end = reading(m, start, samples.last().copied().or(Some(boundary.latest)))?;
-        if samples.len() > 10 || image.stamp <= boundary.now_us || end.latest.at_us < image.stamp {
-            eprintln!("TEN_CAPTURE count={} start={} image={} end={}", samples.len(), boundary.now_us, image.stamp, end.latest.at_us);
-        }""")
+            """        let end = reading(m, start, Some(boundary.latest))?;
+        let mut samples = Vec::with_capacity(1);""")
+    replace(adapter, "        if samples.len() > 10 || image.stamp <= boundary.now_us || end.latest.at_us < image.stamp {",
+            """        if image.stamp <= boundary.now_us || end.latest.at_us < image.stamp {
+            eprintln!("TEN_CAPTURE start={} image={} end={}", boundary.now_us, image.stamp, end.latest.at_us);""")
     manifest = dest / "src.sha256"
     lines = []
     for line in manifest.read_text().splitlines():
