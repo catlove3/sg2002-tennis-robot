@@ -6,8 +6,8 @@
 //!   2. `BallMap` — world-frame multi-target 2D Kalman filter (Joseph-form)
 //!      fusing monocular ball projections across all frames, with Mahalanobis
 //!      association, duplicate merging, and FOV negative-observation pruning.
-//!   3. `BinFilter` — estimate the start-right bucket from camera
-//!      observations and wheel odometry. Keep that landmark fixed for all drops.
+//!   3. `BinFilter` — independently locate the right red bucket and left
+//!      carton. Select one landmark per successful pick.
 //!   4. `BallTracker` (image-space 3-axis Kalman) — closed-loop visual servoing
 //!      on `(cx, cy, 1/sqrt(area))` with latency lead compensation so pickup
 //!      accuracy does not depend on exact camera intrinsic calibration.
@@ -775,9 +775,16 @@ impl BallMap {
     }
 }
 
-/// One stationary landmark on the right of the starting axle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Red,
+    Carton,
+}
+
+/// One stationary landmark in the start frame.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BinFilter {
+    pub kind: Target,
     pub pos: Point,
     cov: Cov2,
     observations: i32,
@@ -788,6 +795,7 @@ pub(super) struct BinFilter {
 impl BinFilter {
     fn new() -> Self {
         Self {
+            kind: Target::Red,
             pos: Point::default(),
             cov: Cov2::iso(1.0),
             observations: 0,
@@ -807,15 +815,66 @@ impl BinFilter {
         Point::new(field.x_min, field.y_min)
     }
 
-    fn observe(&mut self, frame: &mut SensorFrame<'_>, fx: f64, confirm_frames: i32) {
-        let target = self.confirmed_pos().unwrap_or_else(Self::start_right);
-        let best = frame
-            .red_regions
+    fn goal(&self, opposite: Option<Point>) -> Point {
+        self.confirmed_pos().unwrap_or_else(|| {
+            if let Some(p) = opposite {
+                return Point::new(p.x, -p.y);
+            }
+            let p = Self::start_right();
+            if self.kind == Target::Carton {
+                Point::new(p.x, -p.y)
+            } else {
+                p
+            }
+        })
+    }
+
+    fn observe(
+        &mut self,
+        frame: &mut SensorFrame<'_>,
+        fx: f64,
+        confirm_frames: i32,
+        target: Point,
+    ) {
+        let regions = match self.kind {
+            Target::Red => frame.red_regions,
+            Target::Carton => frame.carton_regions,
+        };
+        let best = regions
             .iter()
-            .filter_map(|&r| {
-                let (z, noise, _, _) = project_bin(frame.pose, r, frame.w, fx)?;
+            .copied()
+            .filter_map(|mut r| {
+                let (z, noise, _, _) = match self.kind {
+                    Target::Red => project_bin(frame.pose, r, frame.w, fx)?,
+                    Target::Carton => {
+                        // The carton can fill the width well before the jaw reaches
+                        // its rim. Use its floor edge, independent of box width.
+                        // Ball centers at 1 m and 0.21 m give cy ≈ 188 + 3.25/depth.
+                        let bottom = r.y + r.h - frame.h / 2 - 8;
+                        if bottom <= 0 {
+                            return None;
+                        }
+                        let focal = fx * f64::from(frame.w) / 640.0;
+                        let depth = (3.25 + FX_640 * BALL_DIAMETER_M * 0.5) / f64::from(bottom);
+                        let bearing = (f64::from(frame.w / 2 - r.cx) / focal).atan();
+                        let range = CAM_FORWARD_M + depth / bearing.cos() + BIN_DIAMETER_M * 0.5;
+                        // Express the measured range on the same scale used by dock control.
+                        r.area_ratio = (0.28 / range).powi(2) as f32;
+                        let z = frame.pose.p + Point::polar(range, frame.pose.yaw + bearing);
+                        (z, Cov2::iso((0.08 + range * 0.16).powi(2)), range, bearing)
+                    }
+                };
                 let error = (z - target).norm();
-                (error <= ARENA_SIZE_M / 4.0).then_some((error, r, z, noise))
+                // After a long blind return the bearings can disagree even
+                // with the axle at the landmark. Match on its own side only.
+                let on_approach =
+                    (frame.pose.p - target).norm() < 2.0 * DROP_REACH_M && z.y * target.y > 0.0;
+                let radius = if on_approach {
+                    ARENA_SIZE_M * 0.5
+                } else {
+                    ARENA_SIZE_M * 0.25
+                };
+                (error <= radius).then_some((error, r, z, noise))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -879,11 +938,46 @@ pub(super) struct SensorFrame<'a> {
     pub h: i32,
     pub balls: &'a [Detection],
     pub red_regions: &'a [BucketResult],
+    pub carton_regions: &'a [BucketResult],
+    pub encoder_valid: bool,
     pub pose: Pose,
     pub speed: f64,
     pub omega: f64,
     pub step_ds: f64,
     pub step_dyaw: f64,
+}
+
+/// A continuous forward run must first advance, then stop on both wheels.
+#[derive(Default)]
+struct Contact {
+    last_us: u64,
+    travel: f64,
+    quiet_us: u64,
+    reverse_until: u64,
+}
+
+impl Contact {
+    fn blocked(&mut self, v: &SensorFrame<'_>, action: HuntAction, track_mm: i32) -> bool {
+        if !v.encoder_valid || !matches!(action, HuntAction::Drive(l,r) if l > 0 && r > 0) {
+            *self = Self::default();
+            return false;
+        }
+        let dt = v.now_us.saturating_sub(self.last_us);
+        self.last_us = v.now_us;
+        if dt > 200_000 {
+            self.travel = 0.0;
+            self.quiet_us = 0;
+            return false;
+        }
+        let wheel = v.step_ds.abs() + v.step_dyaw.abs() * f64::from(track_mm) * 0.0005;
+        if wheel > 0.006 * dt as f64 * 1e-6 {
+            self.travel += v.step_ds;
+            self.quiet_us = 0;
+        } else if self.travel >= 0.04 {
+            self.quiet_us += dt;
+        }
+        self.quiet_us >= 900_000
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -902,6 +996,8 @@ pub(super) struct HuntController {
     pub target_balls: u32,
     pub balls: BallMap,
     pub bin: BinFilter,
+    pub other: Option<BinFilter>,
+    contact: Contact,
     pub bounds: ArenaBounds,
     tracker: BallTracker,
     focus: Option<Point>,
@@ -935,6 +1031,8 @@ impl HuntController {
             target_balls,
             balls: BallMap::default(),
             bin: BinFilter::new(),
+            other: None,
+            contact: Contact::default(),
             bounds: ArenaBounds::default(),
             tracker: BallTracker::default(),
             focus: None,
@@ -959,12 +1057,25 @@ impl HuntController {
         }
     }
 
-    /// True when the vision pipeline can skip YOLO to maximize red-bin servo rate.
+    pub(super) fn with_carton(mut self) -> Self {
+        self.other = Some(BinFilter {
+            kind: Target::Carton,
+            ..BinFilter::new()
+        });
+        self
+    }
+
+    pub(super) fn destination(&self) -> Point {
+        self.bin.goal(self.other.and_then(|b| b.confirmed_pos()))
+    }
+
+    /// True when the vision pipeline can skip YOLO to maximize docking rate.
     pub(super) fn skip_yolo_for_close_bin(&self) -> bool {
         self.phase == Phase::ReturnToBin && self.bin.visible.is_some_and(|r| r.area_ratio >= 0.35)
     }
 
     pub(super) fn on_camera_braked(&mut self) {
+        self.contact = Contact::default();
         self.tracker.reset();
         self.estimate = None;
         self.focus = None;
@@ -975,7 +1086,15 @@ impl HuntController {
     /// Called right after the arm completes a pick cycle.
     pub(super) fn after_pick(&mut self, pose: Pose, now_us: u64, held: bool) {
         self.via = None;
+        self.contact = Contact::default();
         self.phase = if held {
+            if let Some(other) = &mut self.other {
+                let current = self.bin.goal(other.confirmed_pos());
+                let alternative = other.goal(self.bin.confirmed_pos());
+                if (alternative - pose.p).norm() < (current - pose.p).norm() {
+                    std::mem::swap(&mut self.bin, other);
+                }
+            }
             let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
             self.balls.clear_near(grab_pt, 0.22);
             Phase::ReturnToBin
@@ -1226,8 +1345,13 @@ impl HuntController {
                 if !valid_box(d, v.w, v.h) {
                     return false;
                 }
-                // Ignore detections lying inside the red bucket's image box.
-                if let Some(r) = self.bin.visible {
+                // Exclude balls in either receptacle, including the inactive one.
+                for r in self
+                    .bin
+                    .visible
+                    .into_iter()
+                    .chain(self.other.and_then(|b| b.visible))
+                {
                     if r.area_ratio >= 0.04 {
                         let bx = d.bbox.x as i32;
                         let by = d.bbox.y as i32;
@@ -1241,7 +1365,10 @@ impl HuntController {
                     }
                 }
                 // Ignore detections projecting inside the confirmed world bucket.
-                if let Some(bp) = bin_world {
+                for bp in bin_world
+                    .into_iter()
+                    .chain(self.other.and_then(|b| b.confirmed_pos()))
+                {
                     if let Some((wp, _, _, _)) = project_ball(v.pose, d, v.w, v.h, self.fx_est) {
                         if (wp - bp).norm() < 0.19 {
                             return false;
@@ -1261,8 +1388,20 @@ impl HuntController {
         if self.phase_start_us == 0 {
             self.phase_start_us = v.now_us;
         }
+        let goal = self.destination();
         self.bin
-            .observe(v, self.fx_est, self.cfg.bucket.confirm_frames);
+            .observe(v, self.fx_est, self.cfg.bucket.confirm_frames, goal);
+        if let Some(other) = &mut self.other {
+            let goal = other.goal(self.bin.confirmed_pos());
+            other.observe(v, self.fx_est, self.cfg.bucket.confirm_frames, goal);
+        }
+        if self.contact.reverse_until != 0 {
+            if v.now_us < self.contact.reverse_until {
+                return self.steer(-self.cfg.chassis.backward_speed, 0);
+            }
+            self.contact = Contact::default();
+            return HuntAction::Brake;
+        }
         self.bounds.observe_interior(v.pose.p, 0.15);
         let playable = self.filter_playable_balls(v);
         self.calibrate_fx(v, &playable);
@@ -1286,7 +1425,7 @@ impl HuntController {
         let ahead =
             v.now_us.saturating_sub(v.stamp_us) as f64 * 1e-6 + self.t.lead_ms as f64 * 0.001;
 
-        match self.phase {
+        let action = match self.phase {
             Phase::SeekBall => self.step_seek(v, &playable),
             Phase::ChaseBall => self.step_chase(v, &playable, ahead as f32),
             Phase::ReturnToBin => self.step_return(v, &playable, ahead),
@@ -1294,7 +1433,19 @@ impl HuntController {
             Phase::PostDropTurn => self.step_post_drop_turn(v, &playable),
             Phase::Explore => self.step_explore(v, &playable),
             Phase::Complete => HuntAction::Done,
+        };
+        if self.contact.blocked(v, action, self.t.track_mm) {
+            self.contact.reverse_until = v.now_us + 900_000;
+            self.via = None;
+            self.focus = None;
+            self.tracker.reset();
+            println!(
+                "TEN_BLOCKED {} {:?} target={:?}",
+                v.now_us, self.phase, self.bin.kind
+            );
+            return self.steer(-self.cfg.chassis.backward_speed, 0);
         }
+        action
     }
 
     // Only compare simultaneous sightings. A point from the previous frame
@@ -1566,10 +1717,13 @@ impl HuntController {
         ahead: f64,
     ) -> HuntAction {
         let cfg = self.cfg.bucket;
-        let goal = self
-            .bin
-            .confirmed_pos()
-            .unwrap_or_else(|| self.bounds.clamp_safe(BinFilter::start_right(), 0.18));
+        let goal = if self.other.is_some() {
+            self.destination()
+        } else {
+            self.bin
+                .confirmed_pos()
+                .unwrap_or_else(|| self.bounds.clamp_safe(BinFilter::start_right(), 0.18))
+        };
         // Commit to one passing side until the axle reaches the waypoint.
         if self
             .bin
@@ -1621,8 +1775,14 @@ impl HuntController {
             return self.steer(if near { self.t.creep } else { self.t.carry }, bias);
         }
 
-        // Follow the actual bearing of the fixed landmark until red returns.
-        let remaining = (goal - v.pose.p).norm() - DROP_REACH_M;
+        // Once within reach, acquire the selected color by turning. The axle
+        // must not chase a bearing that flips as it passes the estimated center.
+        let rel = v.pose.predict(goal);
+        let remaining = rel.range - DROP_REACH_M;
+        if remaining <= 0.0 {
+            return self.steer(0, self.t.search * self.turn_dir);
+        }
+        self.turn_dir = if rel.bearing >= 0.0 { -1 } else { 1 };
         let speed = if remaining > DROP_REACH_M {
             self.t.carry
         } else {
@@ -1996,6 +2156,8 @@ deposit_milli = 850
                 h: 360,
                 balls: &balls,
                 red_regions: red.as_slice(),
+                carton_regions: &[],
+                encoder_valid: true,
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
@@ -2086,6 +2248,8 @@ deposit_milli = 850
             h: 360,
             balls: &[],
             red_regions: regions,
+            carton_regions: &[],
+            encoder_valid: true,
             pose,
             speed: 0.0,
             omega: 0.0,
@@ -2298,6 +2462,88 @@ deposit_milli = 850
         assert_eq!(speeds[0], 94);
         assert_eq!(speeds[3], 32);
         assert!(speeds.windows(2).all(|p| p[0] > p[1]));
+    }
+
+    #[test]
+    fn trial_42_stalled_wheels_back_up_once_after_real_travel() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut c = HuntController::new(t, cfg, 10).with_carton();
+        let mut v = bin_frame(
+            Pose {
+                p: Point::new(-0.104, -0.555),
+                yaw: -80.3_f64.to_radians(),
+            },
+            &[],
+        );
+        c.bin.pos = Point::new(-0.017, -1.101);
+        c.bin.confirmed = true;
+        c.after_pick(v.pose, 1, true);
+        let mut step = |ds, valid| {
+            v.now_us += 60_000;
+            v.stamp_us = v.now_us - 30_000;
+            v.step_ds = ds;
+            v.encoder_valid = valid;
+            c.step(&mut v)
+        };
+        for _ in 0..22 {
+            assert!(matches!(step(0.0,true),HuntAction::Drive(l,r) if l>0 && r>0));
+        }
+        for _ in 0..6 {
+            step(0.012, true);
+        }
+        for _ in 0..20 {
+            assert!(matches!(step(0.0,false),HuntAction::Drive(l,r) if l>0 && r>0));
+        }
+        for _ in 0..6 {
+            step(0.012, true);
+        }
+        for _ in 0..14 {
+            assert!(matches!(step(0.0,true),HuntAction::Drive(l,r) if l>0 && r>0));
+        }
+        for _ in 0..15 {
+            assert!(matches!(step(0.0,true),HuntAction::Drive(l,r) if l<0 && r<0));
+        }
+        assert_eq!(step(0.0, true), HuntAction::Brake);
+        assert_eq!(c.phase, Phase::ReturnToBin);
+    }
+
+    #[test]
+    fn trial_42_choose_nearer_side_and_release_on_its_color() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut c = HuntController::new(t, cfg, 10).with_carton();
+        c.bin.pos = Point::new(0.0, -1.0);
+        c.bin.confirmed = true;
+        let left = Pose {
+            p: Point::new(0.0, 0.71),
+            yaw: std::f64::consts::FRAC_PI_2,
+        };
+        c.after_pick(left, 1, true);
+        assert_eq!(c.bin.kind, Target::Carton);
+        assert_eq!(c.destination(), Point::new(0.0, 1.0));
+        let mask = [BucketResult {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 354,
+            cx: 320,
+            cy: 177,
+            area_ratio: 0.97,
+        }];
+        assert_ne!(c.step(&mut bin_frame(left, &mask)), HuntAction::Release);
+        let mut v = bin_frame(left, &[]);
+        v.carton_regions = &mask;
+        for _ in 1..cfg.bucket.confirm_frames {
+            assert_ne!(c.step(&mut v), HuntAction::Release);
+        }
+        assert_eq!(c.step(&mut v), HuntAction::Release);
+        c.after_release(v.pose, 21_000_000);
+        let right = Pose {
+            p: Point::new(0.0, -0.71),
+            yaw: -left.yaw,
+        };
+        c.after_pick(right, 22_000_000, true);
+        assert_eq!(c.bin.kind, Target::Red);
+        assert_eq!(c.step(&mut bin_frame(right, &mask)), HuntAction::Release);
     }
 
     #[test]

@@ -1,0 +1,57 @@
+{
+  "base_commit": "8ca6f2787dad6ed766c3b526c977011b66bc3869",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "aff460525b554ef2bd69275bb858e03f8caa757e6f367d4e223845512f80e326",
+  "host_tests": {
+    "core": 136,
+    "app": 195,
+    "uart": 3,
+    "fastboot": 28
+  },
+  "previous_trial": {
+    "id": 42,
+    "app_sha256": "ef7efeb6c0dd4db4f66f375d0e7d8beed39791aa087401decfb4cc8f64e211b9",
+    "log_bytes": 462585,
+    "log_sha256": "c647e049b70ccd7b02005f60c06578d7f4dddaacfa6887bf65281f6318d51dc0",
+    "elapsed_s": 292.79262,
+    "frames": 4246,
+    "pick_attempts": 11,
+    "held": 10,
+    "missed": 1,
+    "opens": 10,
+    "verified_deposits": null,
+    "fifth_return_stuck": {
+      "from_s": 100.6,
+      "to_s": 114.6,
+      "forward_frames": 233,
+      "axle_path_mm": 9
+    },
+    "ninth_return_s": 59.789623
+  },
+  "crowded_first_pick": {
+    "scenarios": 80,
+    "aligned": 80
+  },
+  "single_target_sim": {
+    "default_completed": 40,
+    "default_median_s": 175.1,
+    "card_profile_completed": 40,
+    "card_profile_median_s": 123.4
+  },
+  "dual_sim": {
+    "completed": 40,
+    "scenarios": 40,
+    "red": 199,
+    "carton": 201,
+    "median_s": 142.8
+  },
+  "qemu_c906": {
+    "trial": "boot-00000043",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=start-right-red,start-left-carton",
+    "mode": "auto",
+    "config_check": 0,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}

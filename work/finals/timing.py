@@ -16,7 +16,7 @@ from release import version  # noqa: E402
 from boot_times import display, parse  # noqa: E402
 
 # Pin the installed controller independently of future candidate builds.
-TARGET = "ef7efeb6c0dd4db4f66f375d0e7d8beed39791aa087401decfb4cc8f64e211b9"
+TARGET = "aff460525b554ef2bd69275bb858e03f8caa757e6f367d4e223845512f80e326"
 LOGS = CARD / "r09-trials"
 
 
@@ -26,7 +26,7 @@ def inspect(c):
     require(mode == "manual", "非待机模式，未发诊断请求")
     revision, base = version(c)
     print("已配对", mode, count, base, flush=True)
-    require(base == TARGET, "车上程序与 12 月 19 日仅返桶直道提速版不一致")
+    require(base == TARGET, "车上程序与 12 月 19 日左右双目标版不一致")
     # Desktop P maps to U on the wire. The program prints timing first, then
     # uses the existing chassis GET_STATUS and servo position queries only.
     text = c.request("U", key)
@@ -52,7 +52,7 @@ def verify_cost(c):
     before = state(c, False)
     require(before[2] == "manual", "非待机模式，未发请求")
     revision, base = version(c)
-    require(base == TARGET, "车上程序与 12 月 19 日仅返桶直道提速版不一致")
+    require(base == TARGET, "车上程序与 12 月 19 日左右双目标版不一致")
     info = c.request("S")
     m = re.search(r"(?m)^selected=([0-9a-f]{64})$", info)
     require(m and "versions=" + m[1] in info.splitlines(), "配对程序不唯一")

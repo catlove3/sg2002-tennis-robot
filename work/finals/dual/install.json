@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-19",
+  "changed_files": [
+    "/usr/bin/prelim",
+    "/root/phase2-inbox/race.log"
+  ],
+  "race_toml_preserved": true,
+  "app_revision": 1797690735309495422,
+  "app_sha256": "aff460525b554ef2bd69275bb858e03f8caa757e6f367d4e223845512f80e326",
+  "previous_app_sha256": "ef7efeb6c0dd4db4f66f375d0e7d8beed39791aa087401decfb4cc8f64e211b9",
+  "app_bytes": 992464,
+  "race_sha256": "922b93d64372e4e2eaa25225d14aca65d67cc024ba8dae4e9d336087734c658a",
+  "mode": "auto",
+  "trial_count": 42,
+  "pilot_preserved": true,
+  "log_bytes_before": 462585,
+  "log_bytes_after": 0,
+  "log_allocated_blocks_after": 0,
+  "backup_verified": true,
+  "system_partition_readback_bytes": 104857600,
+  "system_partition_readback_verified": true,
+  "changed_4k_blocks": 252,
+  "restored_metadata_inodes": [
+    65,
+    369,
+    370,
+    375,
+    376
+  ],
+  "data_blocks_verified_against_previous_image": true,
+  "unused_inodes_cleared": [
+    381
+  ],
+  "boot_unchanged": true,
+  "kernel_receipt": "../../../fastboot/release/jpu35/install.json",
+  "ejected": true
+}

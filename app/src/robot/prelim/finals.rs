@@ -1,8 +1,8 @@
 //! Map-free visual + dual-Kalman 10-ball race runner for SG2002 hardware.
 //!
 //! Replaces the static table-driven route (`33133.csv`) with live YOLO ball
-//! detection, red-bucket segmentation, cumulative `GET_ENCODER` odometry, a
-//! multi-ball map with a fixed observed bucket, and image-space Kalman
+//! detection, red bucket and brown carton segmentation, wheel odometry, a
+//! multi-ball map with two fixed landmarks, and image-space Kalman
 //! visual servoing (`hunt.rs`). Compatible with `race.toml`, `pilot.toml`,
 //! `pit.py`, and `--check` / `--probe` / `--look` / `--once-race`.
 #[path = "hunt.rs"]
@@ -177,8 +177,50 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
         || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
 }
 
+// One I422 chroma sample per 4 x 2 pixels. On the supplied carton photo
+// the flaps are around (U,V)=(108,138), the dark side (116,135) and
+// the beige floor (121,130). Red and yellow fall outside this hue band.
+fn scan_carton(
+    pixels: &[u8],
+    grid: &mut [u8],
+    w: i32,
+    h: i32,
+    regions: &mut Vec<bucket::BucketResult>,
+) {
+    let width = w as usize;
+    let n = (w * h) as usize;
+    let (y, uv) = pixels.split_at(n);
+    let (u, v) = uv.split_at(n / 2);
+    let mask = &mut grid[..n / 8];
+    for (row, line) in mask.chunks_exact_mut(width / 4).enumerate() {
+        for (col, sample) in line.iter_mut().enumerate() {
+            let i = row * width + col * 2;
+            let du = 128 - i32::from(u[i]);
+            let dv = i32::from(v[i]) - 128;
+            *sample = u8::from(
+                (32..=204).contains(&y[i * 2])
+                    && dv >= 5
+                    && du >= dv
+                    && du * 2 <= dv * 7
+                    && du + dv >= 16,
+            );
+        }
+    }
+    bucket::red_components(mask, w / 2, h / 2, w * h / 400, regions);
+    regions.retain_mut(|r| {
+        r.x *= 2;
+        r.y *= 2;
+        r.cx *= 2;
+        r.cy *= 2;
+        r.w *= 2;
+        r.h *= 2;
+        let fill = r.area_ratio * (w * h) as f32 / (r.w * r.h) as f32;
+        fill >= 0.46 && r.w * 2 >= r.h && r.w <= 4 * r.h && r.y + r.h > h / 2
+    });
+}
+
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
-    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=start-right");
+    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=start-right-red,start-left-carton");
     sync_race_log();
     preflight(t, cfg)?;
     let mut vision = Vision::open(t, start)?;
@@ -196,7 +238,8 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         if let Ok((_, counts)) = car.m.counts() {
             odom.observe(us(start), counts);
         }
-        let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS);
+        let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS).with_carton();
+        let mut carton_regions = Vec::new();
         let mut last_phase = ctrl.phase;
         let mut last_drop_pos: Option<court_predict::geom::Point> = None;
         let mut index = 0u64;
@@ -209,8 +252,17 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 ctrl.on_camera_braked();
                 Ok(())
             })?;
+            scan_carton(
+                &vision.frame.pixels,
+                &mut vision.grid,
+                image.w,
+                image.h,
+                &mut carton_regions,
+            );
             let now = us(start);
-            let (ds, dyaw) = match car.m.counts() {
+            let counts = car.m.counts();
+            let encoder_valid = counts.is_ok();
+            let (ds, dyaw) = match counts {
                 Ok((_, counts)) => odom.observe(now, counts),
                 Err(_) => (0.0, 0.0),
             };
@@ -221,13 +273,15 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 h: image.h,
                 balls: &image.boxes,
                 red_regions: &vision.red_regions,
+                carton_regions: &carton_regions,
+                encoder_valid,
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
-            let was_confirmed = ctrl.bin.confirmed;
+            let previous_bins = [Some(ctrl.bin), ctrl.other];
             let previous_via = ctrl.via;
             let action = ctrl.step(&mut frame);
             if let Some(wp) = ctrl.via.filter(|_| previous_via.is_none()) {
@@ -238,13 +292,17 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 );
             }
             odom.pose = frame.pose;
-            if !was_confirmed && ctrl.bin.confirmed {
-                println!(
-                    "TEN_BIN_LOCK {} forward_mm={:.0} left_mm={:.0}",
-                    now,
-                    ctrl.bin.pos.x * 1000.0,
-                    ctrl.bin.pos.y * 1000.0
-                );
+            for (before, after) in previous_bins.into_iter().zip([Some(ctrl.bin), ctrl.other]) {
+                if let (Some(prev), Some(bin)) = (before, after) {
+                    if !prev.confirmed && bin.confirmed {
+                        println!(
+                            "TEN_BIN_LOCK {now} forward_mm={:.0} left_mm={:.0} target={:?}",
+                            bin.pos.x * 1000.0,
+                            bin.pos.y * 1000.0,
+                            bin.kind
+                        );
+                    }
+                }
             }
             let phase_changed = ctrl.phase != last_phase;
             if phase_changed {
@@ -280,7 +338,18 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 println!("TRACE_SAMPLED {} routine_frames_only", now);
             }
             if log_hunt_frame(index, phase_changed, action) {
-                let (cx, a) = ctrl.bin.visible.map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
+                let visible = |kind| {
+                    [Some(ctrl.bin), ctrl.other]
+                        .into_iter()
+                        .flatten()
+                        .find(|b| b.kind == kind)
+                        .and_then(|b| b.visible)
+                };
+                let (cx, a) =
+                    visible(hunt::Target::Red).map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
+                if let Some(b) = visible(hunt::Target::Carton) {
+                    println!("TEN_BOX {now} cx={} bottom={}", b.cx, b.y + b.h);
+                }
                 println!(
                     "H {} {:?} {}/{} n={} map={} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
                     now,
@@ -315,6 +384,16 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);
+                    if held {
+                        let dest = ctrl.destination();
+                        println!(
+                            "TEN_ROUTE {} target={:?} range_mm={:.0} confirmed={}",
+                            us(start),
+                            ctrl.bin.kind,
+                            (dest - odom.pose.p).norm() * 1000.0,
+                            ctrl.bin.confirmed
+                        );
+                    }
                     last_phase = ctrl.phase;
                 }
                 HuntAction::Release => {
@@ -349,6 +428,28 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carton_samples_exclude_floor_chair_red_and_ball() {
+        let n = 640 * 360;
+        let mut image = vec![0u8; 2 * n];
+        let mut grid = vec![0u8; n / 2];
+        let mut regions = Vec::new();
+        for (y, u, v, matched) in [
+            (118, 108, 138, true),
+            (58, 116, 135, true),
+            (176, 121, 130, false),
+            (201, 118, 128, false),
+            (76, 85, 255, false),
+            (214, 34, 126, false),
+        ] {
+            image[..n].fill(y);
+            image[n..n + n / 2].fill(u);
+            image[n + n / 2..].fill(v);
+            scan_carton(&image, &mut grid, 640, 360, &mut regions);
+            assert_eq!(!regions.is_empty(), matched);
+        }
+    }
 
     #[test]
     fn visual_kalman_preflight_accepts_valid_profile() {
