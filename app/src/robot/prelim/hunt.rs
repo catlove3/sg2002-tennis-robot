@@ -31,6 +31,7 @@ const BALL_DIAMETER_M: f64 = 0.067;
 const BIN_DIAMETER_M: f64 = 0.190;
 const CAM_FORWARD_M: f64 = 0.055;
 const GRAB_REACH_M: f64 = 0.210;
+const BALL_CLEARANCE_M: f64 = 0.29;
 const DROP_REACH_M: f64 = 0.300;
 const ARENA_SIZE_M: f64 = 2.40;
 const MAX_TRACKS: usize = 24;
@@ -272,10 +273,7 @@ impl EncoderOdom {
         let dt_us = at_us.saturating_sub(self.last_us);
         self.last_us = at_us;
 
-        // Guard against impossible single-step counter wrap glitches while never aborting.
-        if !dl.is_finite() || !dr.is_finite() || dl.abs() > 0.6 || dr.abs() > 0.6 {
-            return (0.0, 0.0);
-        }
+        // A delayed frame can span more than one wheel revolution.
         let ds = 0.5 * (dl + dr);
         let dyaw = (dr - dl) / self.track;
         self.pose = self.pose.arc(ds, dyaw);
@@ -654,7 +652,7 @@ impl BallMap {
         bounds: ArenaBounds,
         extra_clear: f64,
     ) -> (Point, bool, bool, Option<Point>) {
-        const R_BALL: f64 = 0.29;
+        const R_BALL: f64 = BALL_CLEARANCE_M;
         const R_BIN: f64 = 0.34;
         const OBSTACLE_MAX_AGE_US: u64 = 18_000_000;
         let ab = goal - pose.p;
@@ -781,8 +779,7 @@ impl BallMap {
     }
 }
 
-/// One stationary landmark per run. The start edge is behind the initial
-/// axle, and both ends of it are possible. No configured range or side.
+/// One stationary landmark on the right of the starting axle.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BinFilter {
     pub pos: Point,
@@ -905,7 +902,7 @@ pub(super) struct HuntController {
     pub bounds: ArenaBounds,
     tracker: BallTracker,
     pub estimate: Option<Estimate>,
-    search_side: i32,
+    pub via: Option<Point>,
     scan_turned: f64,
     phase_dist: f64,
     phase_start_us: u64,
@@ -939,7 +936,7 @@ impl HuntController {
             bounds: ArenaBounds::default(),
             tracker: BallTracker::default(),
             estimate: None,
-            search_side: -1,
+            via: None,
             scan_turned: 0.0,
             phase_dist: 0.0,
             phase_start_us: 0,
@@ -975,6 +972,7 @@ impl HuntController {
 
     /// Called right after the arm completes a pick cycle.
     pub(super) fn after_pick(&mut self, pose: Pose, now_us: u64, held: bool) {
+        self.via = None;
         self.phase = if held {
             let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
             self.balls.clear_near(grab_pt, 0.22);
@@ -1008,6 +1006,10 @@ impl HuntController {
             yaw: pose.yaw,
         };
         self.bounds.observe_interior(self.bin.pos, 0.13);
+        // Only sightings on this return leg share the latest bucket fix.
+        for track in &mut self.balls.tracks {
+            track.active &= track.last_seen_us >= self.phase_start_us;
+        }
         self.balls.clear_near(self.bin.pos, 0.20);
         self.tracker.reset();
         self.estimate = None;
@@ -1174,7 +1176,9 @@ impl HuntController {
     fn drive_to_point(&mut self, v: &SensorFrame<'_>, target: Point, max_speed: i32) -> HuntAction {
         self.last_fine_pivot = false;
         self.align_stall_frames = 0;
-        let rel = v.pose.predict(target);
+        // Aim at a reachable axle position rather than switching the destination
+        // to court center in the middle of a turn.
+        let rel = v.pose.predict(self.bounds.clamp_safe(target, 0.18));
         let err = angle(rel.bearing - v.omega * 0.075);
         if err.abs() > 0.42 {
             let turn_right = if err >= 0.0 { -1 } else { 1 };
@@ -1184,15 +1188,6 @@ impl HuntController {
                 self.t.search
             };
             return self.steer(0, turn_right * speed);
-        }
-        // Wall fence check: never push straight into an arena boundary.
-        let p_ahead = v.pose.p + Point::polar(0.16, v.pose.yaw);
-        let cur_m = self.bounds.wall_margin(v.pose.p);
-        let next_m = self.bounds.wall_margin(p_ahead);
-        if next_m < 0.19 && next_m < cur_m {
-            let to_center = v.pose.predict(self.bounds.center()).bearing;
-            let turn_right = if to_center >= 0.0 { -1 } else { 1 };
-            return self.steer(0, turn_right * self.t.search);
         }
         let max_bias = self.cfg.chassis.turn_pulse_speed_diff.max(14);
         let bias = ((-err * 42.0) as i32).clamp(-max_bias, max_bias);
@@ -1276,7 +1271,7 @@ impl HuntController {
         match self.phase {
             Phase::SeekBall => self.step_seek(v, &playable),
             Phase::ChaseBall => self.step_chase(v, &playable, ahead as f32),
-            Phase::ReturnToBin => self.step_return(v, ahead),
+            Phase::ReturnToBin => self.step_return(v, &playable, ahead),
             Phase::PostDropBackoff => self.step_post_drop_backoff(v),
             Phase::PostDropTurn => self.step_post_drop_turn(v, &playable),
             Phase::Explore => self.step_explore(v, &playable),
@@ -1341,8 +1336,7 @@ impl HuntController {
 
     fn step_seek(&mut self, v: &SensorFrame<'_>, playable: &[Detection]) -> HuntAction {
         self.last_fine_pivot = false;
-        // 1. Live visible ball wins immediately unless a much closer unvisible
-        //    BallMap ball sits right in front of our bumper.
+        // Let the camera choose before consulting the map.
         if let Some(best) = self.pick_best_visible(v, playable) {
             return self.enter_chase(v, playable, best);
         }
@@ -1367,18 +1361,10 @@ impl HuntController {
             }
         }
 
-        // 3. No remembered balls: systematic 360° visual scan, then explore.
-        self.scan_turned += v.step_dyaw.abs();
-        let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
-        if self.scan_turned >= 6.8 || elapsed_us > 9_000_000 {
-            self.phase = Phase::Explore;
-            self.phase_start_us = v.now_us;
-            self.phase_dist = 0.0;
-            self.scan_turned = 0.0;
-            self.explore_count = self.explore_count.saturating_add(1);
-            return HuntAction::Brake;
-        }
-        self.steer(0, self.search_side * self.t.search)
+        // Change viewpoint when neither the camera nor the map has a ball.
+        self.phase = Phase::Explore;
+        self.phase_start_us = v.now_us;
+        self.step_explore(v, playable)
     }
 
     fn step_chase(
@@ -1391,21 +1377,16 @@ impl HuntController {
         self.preview = 0.0;
         let obs = self.tracker.observe(stamp, v.w, v.h, playable);
 
-        // If a much closer ball sits directly in front of the bumper, switch to it
-        // rather than bulldozing through it toward a distant ball.
-        if let (Some(e), Some(closest_idx)) = (obs, self.pick_best_visible(v, playable)) {
-            let cur = &playable[e.index];
-            let cand = &playable[closest_idx];
-            let frame_area = (v.w * v.h).max(1) as f32;
-            let cur_area = cur.bbox.w * cur.bbox.h / frame_area;
-            let cand_area = cand.bbox.w * cand.bbox.h / frame_area;
-            let aim = (v.w / 2 + self.t.aim_px) as f32;
-            if closest_idx != e.index
-                && cand_area >= 0.035
-                && cand_area > cur_area * 1.9
-                && (cand.bbox.x - aim).abs() < 150.0
-            {
-                return self.enter_chase(v, playable, closest_idx);
+        // Give a ball in the pickup lane priority over a more distant track.
+        let aim = (v.w / 2 + self.t.aim_px) as f32;
+        let front = playable
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| (d.bbox.x - aim).abs() <= d.bbox.w * 0.5)
+            .max_by(|(_, a), (_, b)| a.bbox.w.total_cmp(&b.bbox.w));
+        if let Some((idx, ball)) = front {
+            if obs.is_none_or(|e| ball.bbox.w > playable[e.index].bbox.w) {
+                return self.enter_chase(v, playable, idx);
             }
         }
 
@@ -1415,9 +1396,10 @@ impl HuntController {
             return self.chase_from_estimate(v, playable, ahead);
         }
 
-        // Lost the tracked ball: if we were already close to a ball (it likely
-        // clipped the horizontal frame edge!), do NOT blindly jump onto a far
-        // ball behind it and drive over the close ball!
+        // A current detection supersedes a predicted ball that left the image.
+        if let Some(best) = self.pick_best_visible(v, playable) {
+            return self.enter_chase(v, playable, best);
+        }
         self.chase_misses = self.chase_misses.saturating_add(1);
         if let Some((_bp, dx, dy)) = self.balls.close_front_ball(v.pose, 0.36) {
             if dx < 0.24 && self.backup_frames < 10 {
@@ -1434,21 +1416,16 @@ impl HuntController {
             }
         }
 
-        if !playable.is_empty() && self.chase_misses >= 2 {
-            if let Some(best) = self.pick_best_visible(v, playable) {
-                return self.enter_chase(v, playable, best);
-            }
-        }
         if self.chase_misses <= 3 {
             return HuntAction::Brake;
         }
-        // Return cleanly to SeekBall (remembering last seen direction & BallMap).
+        // Resume from the map after the target leaves the image.
         self.tracker.reset();
         self.estimate = None;
         self.phase = Phase::SeekBall;
         self.phase_start_us = v.now_us;
         self.scan_turned = 0.0;
-        self.steer(0, self.search_side * self.t.search)
+        self.step_seek(v, playable)
     }
 
     fn chase_from_estimate(
@@ -1473,9 +1450,6 @@ impl HuntController {
         };
         let aim = v.w / 2 + self.t.aim_px;
         let raw = b.x.round() as i32 - aim;
-        if raw != 0 {
-            self.search_side = raw.signum();
-        }
         let fx = self.fx_est * (v.w as f64 / 640.0);
         let eff_center = if self.align_flip_count >= 2 {
             (self.t.center_px + 20).min((0.085 * fx) as i32)
@@ -1553,9 +1527,62 @@ impl HuntController {
         self.steer(speed, bias)
     }
 
-    fn step_return(&mut self, v: &SensorFrame<'_>, ahead: f64) -> HuntAction {
+    /// Project only the balls in this frame onto the route to the drop point.
+    fn carry_waypoint(
+        &self,
+        v: &SensorFrame<'_>,
+        balls: &[Detection],
+        goal: Point,
+    ) -> Option<Point> {
+        let delta = goal - v.pose.p;
+        let forward = Point::polar(1.0, delta.arg());
+        let left = Point::new(-forward.y, forward.x);
+        let clearance = BALL_CLEARANCE_M;
+        balls
+            .iter()
+            .filter_map(|d| {
+                let (ball, _, _, _) = project_ball(v.pose, d, v.w, v.h, self.fx_est)?;
+                let rel = ball - v.pose.p;
+                let along = rel.x * forward.x + rel.y * forward.y;
+                let side = rel.x * left.x + rel.y * left.y;
+                (along > 0.0 && along < delta.norm() - DROP_REACH_M && side.abs() < clearance)
+                    .then_some((along, side, ball))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, side, ball)| {
+                let offset = if side > 0.0 { -clearance } else { clearance };
+                self.bounds.clamp_safe(ball + left * offset, GRAB_REACH_M)
+            })
+    }
+
+    fn step_return(
+        &mut self,
+        v: &SensorFrame<'_>,
+        playable: &[Detection],
+        ahead: f64,
+    ) -> HuntAction {
         let cfg = self.cfg.bucket;
-        let bin_goal = self.bin.confirmed_pos();
+        let goal = self
+            .bin
+            .confirmed_pos()
+            .unwrap_or_else(BinFilter::start_right);
+        // Commit to one passing side until the axle reaches the waypoint.
+        if self
+            .bin
+            .visible
+            .is_none_or(|r| r.area_ratio < cfg.area_brake)
+        {
+            if self.via.is_none() {
+                self.via = self.carry_waypoint(v, playable, goal);
+            }
+            if let Some(wp) = self.via {
+                if (wp - v.pose.p).norm() > 0.10 {
+                    return self.drive_to_point(v, wp, self.t.mid.min(self.t.carry));
+                }
+            }
+        }
+        self.via = None;
+
         if let Some(r) = self.bin.visible {
             self.scan_turned = 0.0;
             let fx = self.fx_est * (v.w as f64 / 640.0);
@@ -1609,18 +1636,14 @@ impl HuntController {
         // Red bucket not currently in camera FOV.
         self.brake_frames = 0;
         self.last_fine_pivot = false;
-        let goal = bin_goal.unwrap_or_else(BinFilter::start_right);
-        let rel = v.pose.predict(goal);
-        if rel.range > 0.85 {
-            return self.drive_to_point(v, goal, self.t.carry);
-        }
-        let err = angle(rel.bearing - v.omega * ahead);
-        let speed = if err.abs() > 0.65 {
-            self.t.return_turn.max(self.t.search)
+        // Keep closing on the measured landmark when its mask is absent.
+        let remaining = (goal - v.pose.p).norm() - DROP_REACH_M;
+        let speed = if remaining > DROP_REACH_M {
+            self.t.carry
         } else {
-            self.t.search
+            self.t.creep
         };
-        self.steer(0, if err >= 0.0 { -speed } else { speed })
+        self.drive_to_point(v, goal, speed)
     }
 
     fn step_post_drop_backoff(&mut self, v: &SensorFrame<'_>) -> HuntAction {
@@ -1648,11 +1671,8 @@ impl HuntController {
         self.last_fine_pivot = false;
         self.scan_turned += v.step_dyaw.abs();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
-        // Once we have turned away from the bucket (>= 45°), lock onto any visible ball right away.
-        if self.scan_turned >= 0.80 {
-            if let Some(best) = self.pick_best_visible(v, playable) {
-                return self.enter_chase(v, playable, best);
-            }
+        if let Some(best) = self.pick_best_visible(v, playable) {
+            return self.enter_chase(v, playable, best);
         }
         if self.scan_turned >= self.turn_goal_rad || elapsed_us >= 2_800_000 {
             self.phase = Phase::SeekBall;
@@ -1676,7 +1696,7 @@ impl HuntController {
             self.phase = Phase::SeekBall;
             self.phase_start_us = v.now_us;
             self.scan_turned = 0.0;
-            self.search_side = -self.search_side;
+            self.explore_count = self.explore_count.wrapping_add(1);
             return HuntAction::Brake;
         }
         let (wp, _, _, _) = self.balls.plan_waypoint(
@@ -2220,6 +2240,90 @@ deposit_milli = 850
             ctrl.after_release(pose, 22_000_000);
             assert_eq!(ctrl.bin.confirmed_pos(), Some(locked));
         }
+    }
+
+    #[test]
+    fn trial_35_aligned_return_without_a_mask_moves_forward() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let pose = Pose {
+            p: Point::new(0.458, -0.803),
+            yaw: (-141.5_f64).to_radians(),
+        };
+        ctrl.after_pick(pose, 111_625_986, true);
+        ctrl.bin.pos = Point::new(-0.207, -1.329);
+        ctrl.bin.confirmed = true;
+        let mut frame = bin_frame(pose, &[]);
+        frame.now_us = 164_000_000;
+        frame.stamp_us = frame.now_us - 40_000;
+        assert!(matches!(ctrl.step(&mut frame), HuntAction::Drive(l, r) if l>0 && r>0));
+    }
+
+    fn ball(cx: f32, diameter: f32) -> Detection {
+        Detection {
+            bbox: Box2d {
+                x: cx,
+                y: 180.0,
+                w: diameter,
+                h: diameter,
+            },
+            score: 0.95,
+            cls: 0,
+            batch_idx: 0,
+        }
+    }
+
+    #[test]
+    fn trial_35_return_passes_a_visible_ball_on_one_side() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let pose = Pose {
+            p: Point::new(1.755, 0.278),
+            yaw: (-140.7_f64).to_radians(),
+        };
+        ctrl.after_pick(pose, 111_625_986, true);
+        ctrl.bin.pos = Point::new(-0.207, -1.329);
+        ctrl.bin.confirmed = true;
+        let balls = [ball(320.0, 70.0)];
+        let mut frame = bin_frame(pose, &[]);
+        frame.now_us = 124_160_000;
+        frame.balls = &balls;
+        assert!(matches!(ctrl.step(&mut frame), HuntAction::Drive(l,r) if l!=r));
+        let wp = ctrl.via.unwrap();
+        frame.balls = &[];
+        frame.now_us += 50_000;
+        ctrl.step(&mut frame);
+        assert_eq!(ctrl.via, Some(wp));
+    }
+
+    #[test]
+    fn trial_35_empty_map_changes_viewpoint_and_a_live_ball_takes_priority() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let mut frame = bin_frame(Pose::default(), &[]);
+        assert!(matches!(ctrl.step(&mut frame), HuntAction::Drive(l,r) if l>0 && r>0));
+        assert_eq!(ctrl.phase, Phase::Explore);
+        let far = [ball(420.0, 46.0)];
+        frame.balls = &far;
+        frame.now_us += 50_000;
+        frame.stamp_us += 50_000;
+        ctrl.step(&mut frame);
+        assert_eq!(ctrl.phase, Phase::ChaseBall);
+        let both = [far[0], ball(320.0, 290.0)];
+        frame.balls = &both;
+        frame.now_us += 50_000;
+        frame.stamp_us += 50_000;
+        assert_eq!(ctrl.step(&mut frame), HuntAction::Pick);
+    }
+
+    #[test]
+    fn encoder_integrates_a_long_frame_instead_of_discarding_it() {
+        let (t, cfg) = test_tune_and_cfg(0, 240);
+        let mut odom = EncoderOdom::new(t, cfg.motor.ppr);
+        odom.observe(0, [0, 0]);
+        let revs = i32::from(cfg.motor.ppr) * 4;
+        let (ds, _) = odom.observe(10_570_223, [-revs, revs]);
+        assert!((ds - 4.0 * std::f64::consts::PI * 0.062).abs() < 0.0001);
     }
 
     #[test]

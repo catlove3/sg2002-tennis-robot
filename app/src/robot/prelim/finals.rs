@@ -210,7 +210,15 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 step_dyaw: dyaw,
             };
             let was_confirmed = ctrl.bin.confirmed;
+            let previous_via = ctrl.via;
             let action = ctrl.step(&mut frame);
+            if let Some(wp) = ctrl.via.filter(|_| previous_via.is_none()) {
+                println!(
+                    "TEN_VIA {now} x_mm={:.0} y_mm={:.0}",
+                    wp.x * 1000.0,
+                    wp.y * 1000.0
+                );
+            }
             odom.pose = frame.pose;
             if !was_confirmed && ctrl.bin.confirmed {
                 println!(

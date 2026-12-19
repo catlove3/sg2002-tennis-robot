@@ -23,6 +23,7 @@ grep -qF "oscomp#$bsp" "$out/kernel/Cargo.lock"
 mkdir "$out/bsp-tuned"
 git -C .local/sg200x-bsp archive "$bsp" | tar -xf - -C "$out/bsp-tuned"
 patch --batch --fuzz=0 -p1 -d "$out/bsp-tuned" <fastboot/camera-bsp.patch
+patch --batch --fuzz=0 -p1 -d "$out/bsp-tuned" <fastboot/jpu-eoi.patch
 patch --batch --fuzz=0 -p1 -d "$out/kernel" <fastboot/camera-kernel.patch
 # Use only the patched local copy of the locked BSP, with no global cargo settings changed.
 sed -i 's|sg200x-bsp = { git = "https://github.com/yfblock/sg200x-bsp", branch = "oscomp" }|sg200x-bsp = { path = "../bsp-tuned" }|' "$out/kernel/Cargo.toml"

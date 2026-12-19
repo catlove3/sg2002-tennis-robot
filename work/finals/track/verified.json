@@ -1,0 +1,43 @@
+{
+  "base_commit": "28b72ae294c9311583bb88f3092cf92b7043340f",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "5685f4784b3476bc5336c78c9553276c34678996393c350dad856448df37e218",
+  "host_tests": {
+    "core": 136,
+    "app": 181,
+    "uart": 3,
+    "fastboot": 28,
+    "jpu_copy": 1
+  },
+  "previous_trial": {
+    "id": 35,
+    "app_sha256": "7940fbc2cd163b061674761d260db9822323a91099befe9ed89fe65362a8ce01",
+    "log_sha256": "b7ed82ddfdac26ee3f34cfddbcf8dac5095664a50c18eeb1991dc65253371de1",
+    "elapsed_s": 438.005317,
+    "frames": 6047,
+    "held": 10,
+    "opens": 10,
+    "camera_io_errors": 24,
+    "verified_deposits": null
+  },
+  "ten_ball_simulation": {
+    "right_bucket": true,
+    "scenarios": 40,
+    "default_completed": 40,
+    "default_deposited": 400,
+    "default_median_s": 188.1,
+    "card_profile_completed": 40,
+    "card_profile_deposited": 400,
+    "card_profile_median_s": 143.7,
+    "card_tuning_sha256": "19c6b1a0f1195727374d2f11a3fad7ca4c3de76f3366c1900bc6990614b6be0a"
+  },
+  "qemu_c906": {
+    "trial": "boot-00000036",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=start-right",
+    "mode": "auto",
+    "config_check": 0,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}

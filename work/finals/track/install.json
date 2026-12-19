@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-19",
+  "changed_file": "/usr/bin/prelim",
+  "app_revision": 1797683622469964160,
+  "app_sha256": "5685f4784b3476bc5336c78c9553276c34678996393c350dad856448df37e218",
+  "previous_app_sha256": "7940fbc2cd163b061674761d260db9822323a91099befe9ed89fe65362a8ce01",
+  "app_bytes": 976080,
+  "mode": "auto",
+  "trial_count": 35,
+  "profile_and_log_preserved": true,
+  "system_partition_readback_bytes": 104857600,
+  "system_partition_readback_verified": true,
+  "changed_4k_blocks": 245,
+  "restored_metadata_inode": 369,
+  "unused_inode_cleared": 372,
+  "kernel_receipt": "../../../fastboot/release/jpu35/install.json",
+  "ejected": true
+}

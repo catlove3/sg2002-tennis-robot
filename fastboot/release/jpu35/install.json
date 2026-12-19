@@ -1,0 +1,13 @@
+{
+  "date": "2026-12-19",
+  "changed_file": "starryos.uimg",
+  "on_card_backup": "starryos.cam",
+  "confirmed_backup_sha256": "aff8020caa49b4c8e7a11cab1252e0210ef4d7910f51497a057e921b9f459776",
+  "readback_sha256": "2754783ba628c7eb5be15016bfa7e90aef763acde7b31ef0f3abb55b661d2b48",
+  "readback_bytes": 3970992,
+  "verified_twice": true,
+  "tool": "JpuKernel.ps1",
+  "tool_sha256": "f53dc4ef0239e189e91e5ea6417c4ad2cc6e1b442c65acb442b5ae46684e5bef",
+  "safe_eject": true,
+  "hardware_camera_test": false
+}
