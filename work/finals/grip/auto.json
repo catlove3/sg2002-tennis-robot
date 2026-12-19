@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-19",
+  "changed_file": "/root/phase2-inbox/race.mode",
+  "previous_mode": "manual",
+  "mode": "auto",
+  "app_sha256": "1cf33de899e49bffccba8564faafe1708b5189e75545a24b37c6722ebb5af873",
+  "trial_count_at_write": 33,
+  "previous_log_and_profile_preserved": true,
+  "changed_4k_blocks": [
+    64,
+    8511
+  ],
+  "system_partition_readback_bytes": 104857600,
+  "system_partition_readback_verified": true,
+  "boot_and_tail_unchanged": true,
+  "ejected": true,
+  "qemu_c906": {
+    "trial": "boot-00000034",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=auto-corner",
+    "before_network_service": true,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}
