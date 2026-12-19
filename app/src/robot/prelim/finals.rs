@@ -1,454 +1,31 @@
-//! Physical adapter for the pinned ten-ball release.
+//! Map-free visual + dual-Kalman 10-ball race runner for SG2002 hardware.
+//!
+//! Replaces the static table-driven route (`33133.csv`) with live YOLO ball
+//! detection, red-bucket segmentation, cumulative `GET_ENCODER` odometry, a
+//! world-frame multi-ball + bucket 2D Kalman map, and image-space Kalman
+//! visual servoing (`hunt.rs`). Compatible with `race.toml`, `pilot.toml`,
+//! `pit.py`, and `--check` / `--probe` / `--look` / `--once-race`.
+#[path = "hunt.rs"]
+mod hunt;
+
 use super::*;
-use tennis_route::{
-    calibration::{pwm, Calibration, Curve},
-    coast,
-    control::{
-        verified::{self, Approach, Departure, Evidence, Options, Rim},
-        Backend, Command, Receipt, Settings,
-    },
-    counted::{Arrival, Clearance, Counted, Settling},
-    course::{Course, Kind, Rule},
-    encoder::{EncoderConfig, Reading, Snapshot, Tracker},
-    lens::Lens,
-    motion::{Cruise, Response},
-    red::{Component, Fusion},
-    regulator::{Directive, Regulator, Segment},
-    sphere::{Bounds, Policy, SphereCamera},
-    vision::{Detections, Frame, MAX_POINTS},
-    Fault,
-};
+use hunt::{EncoderOdom, HuntAction, HuntController, Phase, SensorFrame, TARGET_BALLS};
+use tennis_route::course::Rule;
 
 include!("release.rs");
-type Result<T> = std::result::Result<T, Fault>;
+const _: (&str, f64, fn()) = (CHART, RPM, install);
 
-fn err(f: Fault) -> io::Error {
-    io::Error::other(format!("ten {f:?}"))
-}
-fn transport(e: io::Error) -> Fault {
-    println!("TEN_IO {e}");
-    Fault::Actuator
-}
-fn duration(s: f64) -> Result<u64> {
-    let clamped = if s.is_finite() { s.clamp(0.0, 24.0) } else { 0.0 };
-    Ok((clamped * 1e6).round() as u64)
-}
-fn until(start: Instant, at: u64) {
-    let delta = at.saturating_sub(us(start));
-    if delta > 0 {
-        thread::sleep(Duration::from_micros(delta))
-    }
-}
-
-struct Profile {
-    cal: Calibration,
-    settings: Settings,
-    opt: Options,
-    sensor: SphereCamera,
-    counts: EncoderConfig,
-    approach: Approach,
-}
-impl Profile {
-    fn new(t: Tune, cfg: Config, rows: u16) -> Result<Self> {
-        install();
-        if cfg.motor.ppr == 0
-            || cfg.motor.speed_scale <= 0
-            || !(1..=100).contains(&t.far)
-            || !(1..=100).contains(&t.carry)
-            || !cfg.arm.angle_max.is_finite()
-            || cfg.arm.pulse_max <= cfg.arm.pulse_min
-        {
-            return Err(Fault::Calibration);
-        }
-        let scale = std::f64::consts::PI * f64::from(t.wheel_mm) / 1000.;
-        let track = f64::from(t.track_mm) / (10. * f64::from(t.yaw_percent));
-        let pitch = scale / f64::from(cfg.motor.ppr);
-        let counts = EncoderConfig {
-            scale: [-pitch, pitch],
-            extrapolate: false,
-            update_speeds: true,
-        };
-        const COMMAND_RPM: f64 = 150.;
-        let target_rpm = COMMAND_RPM * f64::from(limit(t, cfg)) / 100.;
-        let top = scale * target_rpm.min(RPM) / 60.;
-        let times = [0., 0.05, 0.10, 0.125, 0.18, 0.28, 0.7, 1.6, 2.8];
-        let values = times.map(|s: f64| {
-            let d = (s - 0.100).max(0.);
-            d + 0.07 * (-d / 0.1).exp_m1()
-        });
-        let c = Curve::new(&times, &values)?;
-        let cal = Calibration::measured(c.clone(), c, top, track)?;
-        let settings = Settings::example(Response::example(0.084, 0.100));
-        let lens = Lens::default();
-        let sensor = SphereCamera {
-            rows,
-            cy: f64::from(rows) / 2.,
-            ..lens.sensor
-        }
-        .validate()?;
-        let opt = Options {
-            camera: sensor.lens,
-            mount: lens.mount,
-            max_frames: Options::TRACKED_FRAMES,
-            ..Options::example()
-        };
-        opt.rim_at_goal()?;
-        sensor.bin_stands(opt.mount)?;
-        let a = tennis_route::tactics::tactics();
-        let approach = Approach::Guarded(verified::Adaptive {
-            motion: Counted {
-                advance_m: 0.070,
-                settling: Settling::Images,
-                clearance: Clearance::Inward {
-                    wall_margin: a.wall,
-                    inward: a.inward,
-                    corridor: a.corridor,
-                    away: a.away,
-                },
-            },
-            arm: verified::ArmTimes::RACE,
-            feed_limit_m_s: Some(0.005),
-        });
-        Ok(Self {
-            cal,
-            settings,
-            opt,
-            sensor,
-            counts,
-            approach,
-        })
-    }
-}
-
-fn course() -> Result<Course> {
-    let c = Course::race(FIELD, RULE)?;
-    if c.active_balls().len() != 10
-        || c.legs().iter().filter(|l| !l.via).count() != 20
-        || c.legs()
-            .iter()
-            .filter(|l| !l.via)
-            .enumerate()
-            .any(|(n, l)| l.stage() != n)
-    {
-        return Err(Fault::Course);
-    }
-    Ok(c)
-}
 pub(super) fn preflight(t: Tune, cfg: Config) -> io::Result<()> {
-    course().map_err(err)?;
-    for h in [360, 480] {
-        Profile::new(t, cfg, h).map_err(err)?;
+    if cfg.motor.ppr == 0
+        || cfg.motor.speed_scale <= 0
+        || !(1..=100).contains(&t.far)
+        || !(1..=100).contains(&t.carry)
+        || !cfg.arm.angle_max.is_finite()
+        || cfg.arm.pulse_max <= cfg.arm.pulse_min
+    {
+        return Err(io::Error::other("invalid hardware profile"));
     }
     Ok(())
-}
-fn limit(t: Tune, cfg: Config) -> i16 {
-    wheel_pwm(
-        t.far.min(t.carry),
-        cfg.motor.min_speed,
-        cfg.motor.speed_scale,
-    )
-}
-fn request(level: i16, t: Tune, cfg: Config) -> Result<i32> {
-    if level == 0 {
-        return Ok(0);
-    }
-    let mag = level.abs().clamp(1, 65);
-    let m = cfg.motor;
-    let target = (mag * limit(t, cfg) + 32) / 65;
-    let q = (1..=t.far.min(t.carry))
-        .min_by_key(|&v| (wheel_pwm(v, m.min_speed, m.speed_scale) - target).abs())
-        .ok_or(Fault::Calibration)?;
-    Ok(q * i32::from(level.signum()))
-}
-
-#[track_caller]
-fn snapshot(m: &mut Motor, start: Instant) -> Result<Snapshot> {
-    let begin = us(start);
-    let (stamp, raw) = m.counts().map_err(transport)?;
-    let got = us(start);
-    let sent = stamp.duration_since(start).as_micros() as u64;
-    if sent.saturating_sub(begin) >= 15_000 {
-        println!("TEN_ENCODER_RECOVERED elapsed_us={}", got - begin);
-    }
-    Ok(Snapshot {
-        at_us: sent + got.saturating_sub(sent) / 2,
-        raw,
-    })
-}
-
-#[track_caller]
-fn reading(m: &mut Motor, start: Instant, previous: Option<Snapshot>) -> Result<Reading> {
-    let previous = match previous {
-        Some(s) if us(start).saturating_sub(s.at_us) < 28_000 => s,
-        _ => snapshot(m, start)?,
-    };
-    until(start, previous.at_us + 6_000);
-    let latest = snapshot(m, start)?;
-    let (previous, latest) = if latest.at_us.saturating_sub(previous.at_us) > 50_000 {
-        until(start, latest.at_us + 6_000);
-        (latest, snapshot(m, start)?)
-    } else {
-        (previous, latest)
-    };
-    Ok(Reading {
-        previous,
-        latest,
-        now_us: us(start).max(latest.at_us),
-    })
-}
-
-fn motion_ok(car: &Car) -> Result<()> {
-    car.check().map_err(transport)
-}
-
-struct Board<'a> {
-    car: &'a mut Car,
-    vision: &'a mut Vision,
-    p: &'a Profile,
-    cfg: Config,
-    t: Tune,
-    last: Option<Reading>,
-    queued: Option<Reading>,
-    history: Vec<Snapshot>,
-    last_serial: u64,
-    discard: bool,
-    braked: bool,
-    hold_pivot: bool,
-    brake_latched: bool,
-    target: Option<(f64, f64, f64)>,
-    holding: bool,
-    cycle: u8,
-}
-impl Board<'_> {
-    fn brake(&mut self) -> Result<()> {
-        self.car.brake().map_err(transport)?;
-        self.braked = true;
-        self.discard = true;
-        Ok(())
-    }
-    fn drive(&mut self, l: i16, r: i16) -> Result<()> {
-        motion_ok(self.car)?;
-        self.braked = false;
-        self.car
-            .m
-            .drive(request(l, self.t, self.cfg)?, request(r, self.t, self.cfg)?);
-        self.discard = true;
-        motion_ok(self.car)
-    }
-    fn wait(&self, seconds: f64) -> Result<()> {
-        self.car
-            .wait(duration(seconds)?.div_ceil(1000))
-            .map_err(transport)?;
-        motion_ok(self.car)
-    }
-    fn settle_pivot(&mut self, seconds: f64) -> Result<()> {
-        let start = Instant::now();
-        let end = duration(seconds)?;
-        let mut next = 10_000;
-        while next < end.min(600_000) {
-            until(start, next);
-            if us(start) >= end.min(600_000) {
-                break;
-            }
-            motion_ok(self.car)?;
-            self.brake()?;
-            next = us(start) + 10_000;
-        }
-        self.wait(end.saturating_sub(us(start)) as f64 * 1e-6)
-    }
-    fn regulate(&mut self, segment: Segment, seconds: f64, mut levels: [i16; 2]) -> Result<()> {
-        let start = self.car.start;
-        let first = reading(&mut self.car.m, start, self.last.map(|r| r.latest))?;
-        let pivot = matches!(segment, Segment::Pulse { pivot: true, .. });
-        let refreshed = (pivot && self.hold_pivot) || matches!(segment, Segment::Approach { .. });
-        let brake = coast::braking(self.p.settings.response.brake, refreshed, false, 0., 0.);
-        let mut reg = Regulator::new(self.p.counts, first, segment, seconds, brake)?;
-        if matches!(segment, Segment::Approach { .. }) {
-            if let Some((r, b, w)) = self.target.take() {
-                let _ = reg.track_target(r, b, w);
-            }
-        }
-        let change = matches!(
-            segment,
-            Segment::Approach {
-                arrival: Arrival { last: false, .. },
-                ..
-            }
-        );
-        let mut prev = first.latest;
-        let end = first.now_us + duration(seconds)?;
-        self.drive(levels[0], levels[1])?;
-        let mut refreshed_at = us(start);
-        while let Some(next) = reg.next_poll_us() {
-            motion_ok(self.car)?;
-            if change && next >= end {
-                until(start, end);
-                return Ok(());
-            }
-            until(start, next.saturating_sub(2_000));
-            let r = reading(&mut self.car.m, start, Some(prev))?;
-            prev = r.latest;
-            if change && r.now_us >= end {
-                return Ok(());
-            }
-            match reg.poll(r) {
-                Ok(Directive::ChangeSpeed) => return Ok(()),
-                Ok(Directive::Brake | Directive::BrakeLeft | Directive::BrakeRight) => {
-                    self.brake_latched = matches!(segment, Segment::Approach { .. });
-                    self.brake()?;
-                    if pivot && self.hold_pivot {
-                        coast::stop_pivot(r);
-                    }
-                    return Ok(());
-                }
-                Ok(Directive::Continue) => {}
-                Ok(Directive::Slow(v)) => {
-                    let v = v.map(i16::from);
-                    if v != levels {
-                        levels = v;
-                        self.drive(levels[0], levels[1])?;
-                        refreshed_at = us(start);
-                    }
-                }
-                Err(fault) => {
-                    eprintln!("TEN_POLL warning {fault:?}, braking and continuing");
-                    self.brake()?;
-                    return Ok(());
-                }
-            }
-            if us(start).saturating_sub(refreshed_at) >= 70_000 {
-                self.drive(levels[0], levels[1])?;
-                refreshed_at = us(start);
-            }
-        }
-        self.brake()
-    }
-}
-
-fn observe(sensor: SphereCamera, kind: Kind, image: &Image) -> Result<(Detections, Option<Rim>)> {
-    if image.w != 640 || image.h != i32::from(sensor.rows) {
-        return Ok((Detections::default(), None));
-    }
-    if kind == Kind::Bin {
-        let Some(b) = &image.red else {
-            return Ok((Detections::default(), None));
-        };
-        let rim = Some(Rim {
-            area: f64::from(b.area_ratio).clamp(0.0, 1.0),
-            offset: (f64::from(b.cx) - 320.).clamp(-440., 440.),
-        });
-        let d = sensor
-            .bin(
-                Component {
-                    left: f64::from(b.x),
-                    width: f64::from(b.w),
-                    top: f64::from(b.y),
-                    bottom: f64::from(b.y + b.h),
-                },
-                0.,
-                Fusion::Weighted {
-                    radius_sd: 0.0025,
-                    optical_scale: 1.5,
-                },
-            )
-            .unwrap_or_default();
-        return Ok((d, rim));
-    }
-    let mut valid: Vec<(Bounds, f32)> = Vec::new();
-    for d in &image.boxes {
-        let b = d.bbox;
-        if ![b.x, b.y, b.w, b.h].into_iter().all(f32::is_finite) || b.w <= 0. || b.h <= 0. {
-            continue;
-        }
-        let mut r = Bounds::from_center(b.x.into(), b.y.into(), b.w.into(), b.h.into());
-        r.left = r.left.clamp(0., 640.);
-        r.right = r.right.clamp(r.left, 640.);
-        r.top = r.top.clamp(0., f64::from(sensor.rows));
-        r.bottom = r.bottom.clamp(r.top, f64::from(sensor.rows));
-        if r.right > r.left && r.bottom > r.top {
-            valid.push((r, d.score.clamp(0.0, 1.0)));
-        }
-    }
-    if valid.len() > MAX_POINTS {
-        valid.sort_by(|a, b| b.1.total_cmp(&a.1));
-        valid.truncate(MAX_POINTS);
-    }
-    let boxes: Vec<Bounds> = valid.iter().map(|(r, _)| *r).collect();
-    let scores: Vec<f32> = valid.iter().map(|(_, s)| *s).collect();
-    let detections = sensor
-        .scored_balls(&boxes, Policy::Cap, &scores)
-        .unwrap_or_default();
-    Ok((detections, None))
-}
-
-impl Board<'_> {
-    fn view(&mut self, kind: Kind, inspect: bool, _in_motion: bool) -> Result<Evidence> {
-        motion_ok(self.car)?;
-        let start = self.car.start;
-        let boundary = match self.last {
-            Some(r) => r,
-            None => reading(&mut self.car.m, start, None)?,
-        };
-        let discard = inspect && self.discard;
-        let m = &mut self.car.m;
-        let vision = &mut self.vision;
-        let braked = &mut self.braked;
-        if discard {
-            let _ = fresh_capture(
-                &mut vision.dropped,
-                || vision.camera.get_frame_into(&mut vision.frame),
-                || {
-                    if !*braked {
-                        m.brake();
-                        *braked = true;
-                    }
-                    Ok(())
-                },
-            );
-        }
-        let image = vision
-            .next(kind == Kind::Bin, false, || {
-                if !*braked {
-                    m.brake();
-                    *braked = true;
-                }
-                Ok(())
-            })
-            .map_err(transport)?;
-        if inspect {
-            self.discard = false;
-        }
-        let (detections, rim) = observe(self.p.sensor, kind, &image)?;
-        let end = reading(m, start, Some(boundary.latest))?;
-        let mut samples = Vec::with_capacity(1);
-        if end.previous.at_us > boundary.latest.at_us && end.previous.at_us < end.latest.at_us {
-            samples.push(end.previous);
-        }
-        self.history = samples;
-        self.queued = Some(end);
-        let serial = image.stamp.max(self.last_serial.saturating_add(1));
-        self.last_serial = serial;
-        let before_us = image.stamp.saturating_sub(boundary.now_us).max(1);
-        let after_us = end.now_us.saturating_sub(image.stamp).max(1);
-        let mapped = self.p.opt.mount.map(detections).unwrap_or_default();
-        let frame = Frame {
-            serial,
-            kind,
-            before: before_us as f64 * 1e-6,
-            after: after_us as f64 * 1e-6,
-            detections: mapped,
-        };
-        println!(
-            "TEN_FRAME {} {:?} terminal={} n={} wait_us={} infer_us={}",
-            image.stamp,
-            kind,
-            inspect,
-            frame.detections.points().len(),
-            end.now_us.saturating_sub(boundary.now_us),
-            image.timing.forward_us
-        );
-        Ok(Evidence { frame, rim })
-    }
 }
 
 fn angles(cfg: Config, raw: [i32; 3]) -> Option<[f32; 3]> {
@@ -459,427 +36,263 @@ fn angles(cfg: Config, raw: [i32; 3]) -> Option<[f32; 3]> {
     Some(raw.map(|v| (v - a.pulse_min) as f32 * a.angle_max / (a.pulse_max - a.pulse_min) as f32))
 }
 
-impl Board<'_> {
-    fn joints(&mut self) -> Option<[f32; 3]> {
-        let arm = self.car.arm().ok()?;
-        let mut raw = [0; 3];
-        for (id, val) in raw.iter_mut().enumerate() {
-            match arm.query_position(id as i32) {
-                Some(v) => *val = v,
-                None => {
-                    println!("NO_PRAD id={id}");
-                    return None;
-                }
-            }
-        }
-        angles(self.cfg, raw)
+fn read_joints(car: &mut Car, cfg: Config) -> Option<[f32; 3]> {
+    let arm = car.arm().ok()?;
+    let mut raw = [0; 3];
+    for (id, val) in raw.iter_mut().enumerate() {
+        *val = arm.query_position(id as i32)?;
     }
-    fn home(&mut self) -> Result<()> {
-        let a = self.cfg.arm;
-        let t = self.t;
-        let arm = self.car.arm().map_err(transport)?;
-        arm.set_angle(0, a.servo0_ready, t.lift_ms);
-        arm.set_angle(1, a.servo1_ready, t.lift_ms);
-        arm.set_angle(2, a.id2_angle_open, t.open_ms);
-        self.car
-            .wait((t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)
-            .map_err(transport)?;
-        let target = [a.servo0_ready, a.servo1_ready, a.id2_angle_open];
-        if let Some(actual) = self.joints() {
-            println!("TEN_HOME target={target:?} actual={actual:?}");
-        } else {
-            println!("TEN_HOME target={target:?} actual=unreadable");
-        }
-        Ok(())
-    }
-    fn stationary(&mut self) -> Result<()> {
-        self.brake()?;
-        for _ in 0..6 {
-            let _ = self.car.poll();
-            if self.car.odom.now.stopped() {
-                self.car.wait(20).map_err(transport)?;
-                return Ok(());
-            }
-            self.car.wait(15).map_err(transport)?;
-        }
-        Ok(())
-    }
-    fn move_arm(&mut self, kind: Kind) -> Result<Receipt> {
-        self.stationary()?;
-        let a = self.cfg.arm;
-        let t = self.t;
-        if kind == Kind::Ball {
-            let arm = self.car.arm().map_err(transport)?;
-            arm.set_angle(2, a.id2_angle_open, t.down_ms);
-            arm.set_angle(0, a.servo0_grab, t.down_ms);
-            arm.set_angle(1, a.servo1_grab, t.down_ms);
-            self.car
-                .wait((t.down_ms + t.pad_ms) as u64)
-                .map_err(transport)?;
-            if let Some(actual) = self.joints() {
-                println!("TEN_LOWER actual={actual:?}");
-            }
-            self.car
-                .arm()
-                .map_err(transport)?
-                .set_angle(2, a.id2_angle_close, t.close_ms);
-            self.car
-                .wait((t.close_ms + t.pad_ms) as u64)
-                .map_err(transport)?;
-            let arm = self.car.arm().map_err(transport)?;
-            arm.set_angle(0, a.servo0_lift, t.lift_ms);
-            arm.set_angle(1, a.servo1_lift, t.lift_ms);
-            self.car
-                .wait((t.lift_ms + t.pad_ms) as u64)
-                .map_err(transport)?;
-            if let Some(actual) = self.joints() {
-                println!("TEN_ARM Ball actual={actual:?}");
-            }
-            self.holding = true;
-            Ok(Receipt::Held)
-        } else {
-            self.car
-                .arm()
-                .map_err(transport)?
-                .set_angle(2, a.id2_angle_open, t.open_ms);
-            self.car
-                .wait((t.open_ms + t.pad_ms) as u64)
-                .map_err(transport)?;
-            if let Some(actual) = self.joints() {
-                println!("TEN_ARM Bin actual={actual:?}");
-            }
-            self.holding = false;
-            self.cycle += 1;
-            println!(
-                "RELEASE_CYCLE {} ten={} verify_bottom_impact_in_video",
-                us(self.car.start),
-                self.cycle
-            );
-            if self.cycle < 10 {
-                self.home()?;
-            }
-            Ok(Receipt::Opened)
-        }
-    }
+    angles(cfg, raw)
 }
 
-impl Backend for Board<'_> {
-    fn predictive_vision(&self) -> bool {
-        true
+fn home_arm(car: &mut Car, cfg: Config, t: Tune, wait_ms: u64) -> io::Result<()> {
+    let a = cfg.arm;
+    let arm = car.arm()?;
+    arm.set_angle(0, a.servo0_ready, t.lift_ms);
+    arm.set_angle(1, a.servo1_ready, t.lift_ms);
+    arm.set_angle(2, a.id2_angle_open, t.open_ms);
+    car.wait(wait_ms)?;
+    let target = [a.servo0_ready, a.servo1_ready, a.id2_angle_open];
+    if let Some(actual) = read_joints(car, cfg) {
+        println!("TEN_HOME target={target:?} actual={actual:?}");
+    } else {
+        println!("TEN_HOME target={target:?} actual=unreadable");
     }
-    fn tight_turn(&mut self, enabled: bool) -> Result<()> {
-        self.hold_pivot = enabled;
-        Ok(())
-    }
-    fn encoder_config(&self) -> Option<EncoderConfig> {
-        Some(self.p.counts)
-    }
-    fn counted_motion(&self) -> bool {
-        true
-    }
-    fn encoders(&mut self) -> Result<Reading> {
-        motion_ok(self.car)?;
-        let r = if let Some(r) = self.queued.take() {
-            r
-        } else {
-            self.history.clear();
-            reading(&mut self.car.m, self.car.start, self.last.map(|r| r.latest))?
-        };
-        let before = coast::diagnostic()[0];
-        coast::observe(r);
-        let [class, elapsed, attempts] = coast::diagnostic();
-        if class != before {
-            println!("TEN_BRAKE class={class} elapsed_ms={elapsed} attempts={attempts}");
-        }
-        self.last = Some(r);
-        Ok(r)
-    }
-    fn wheel_history(&self) -> Result<&[Snapshot]> {
-        Ok(&self.history)
-    }
-    fn begin(&mut self, stage: u8, via: bool) -> Result<()> {
-        println!("TEN_STAGE {} via={via} us={}", stage, us(self.car.start));
-        motion_ok(self.car)
-    }
-    fn command(&mut self, cmd: Command) -> Result<()> {
-        motion_ok(self.car)?;
-        match cmd {
-            Command::Pulse {
-                cmd, pivot, wait, ..
-            } => {
-                let level =
-                    i16::from(pwm(cmd.request.unsigned_abs())?) * i16::from(cmd.request.signum());
-                self.regulate(
-                    Segment::Pulse {
-                        metres: cmd.settled_metres,
-                        pivot,
-                        separate: false,
-                    },
-                    cmd.seconds,
-                    [if pivot { -level } else { level }, level],
-                )?;
-                if pivot && self.hold_pivot && self.braked {
-                    return self.settle_pivot(wait);
-                }
-                self.wait(wait)
-            }
-            Command::Cruise { cmd, .. } => {
-                let start = self.car.start;
-                let end = us(start) + duration(cmd.seconds)?;
-                let mut refreshed = None;
-                loop {
-                    if refreshed.is_none_or(|t| us(start).saturating_sub(t) > 50_000) {
-                        self.drive(cmd.left_pwm.into(), cmd.right_pwm.into())?;
-                        refreshed = Some(us(start));
-                    }
-                    until(start, (us(start) + 24_000).min(end));
-                    motion_ok(self.car)?;
-                    if us(start) >= end {
-                        break;
-                    }
-                }
-                motion_ok(self.car)
-            }
-            Command::Brake { wait, .. } => {
-                self.brake_latched = false;
-                self.brake()?;
-                self.wait(wait)
-            }
-            Command::Still { seconds } => {
-                self.brake()?;
-                self.wait(seconds)
-            }
-        }
-    }
-    fn steer_target(&mut self, range: f64, bearing: f64, track: f64) {
-        self.target = Some((range, bearing, track));
-    }
-    fn approach(&mut self, _: u32, cmd: Cruise, arrival: Arrival) -> Result<()> {
-        if !arrival.remaining_m.is_finite() {
-            return self.brake();
-        }
-        if self.brake_latched || arrival.remaining_m <= 0. {
-            self.brake_latched = true;
-            return self.brake();
-        }
-        let levels = [cmd.left_pwm, cmd.right_pwm];
-        self.regulate(
-            Segment::Approach {
-                arrival,
-                levels,
-                top_m_s: self.p.cal.top(),
-            },
-            cmd.seconds,
-            levels.map(i16::from),
-        )
-    }
-    fn capture(&mut self, kind: Kind, _: u32) -> Result<Frame> {
-        Ok(self.view(kind, false, false)?.frame)
-    }
-    fn capture_in_stride(&mut self, kind: Kind, _: u32) -> Result<Frame> {
-        Ok(self.view(kind, false, true)?.frame)
-    }
-    fn inspect(&mut self, kind: Kind, _: u32) -> Result<Evidence> {
-        self.view(kind, true, false)
-    }
-    fn action(&mut self, kind: Kind, _: f64) -> Result<Receipt> {
-        self.move_arm(kind)
-    }
-    fn stop(&mut self) -> Result<()> {
-        self.brake()
-    }
-}
-
-fn execute<B: Backend>(backend: &mut B, course: &Course, p: &Profile) -> Result<()> {
-    let report = verified::run_tuned(
-        backend,
-        course,
-        &p.cal,
-        p.settings,
-        p.opt,
-        p.approach,
-        verified::Tuning {
-            sensor: p.sensor,
-            departure: Departure::Retreat80,
-        },
-    )?;
-    println!(
-        "TEN_DONE actions={} views={} terminal={} verify_deposits_in_video",
-        report.completed_actions, report.images, report.terminal_images
-    );
     Ok(())
 }
 
-pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
-    let route = course().map_err(err)?;
-    println!("TEN_START field={FIELD} rule={RULE:?} chart={CHART} balls=10");
-    let mut vision = Vision::open(t, start)?;
-    let p = Profile::new(t, cfg, vision.camera.info().height).map_err(err)?;
-    let mut car = Car::open(t, cfg, start, true)?;
-    let mut board = Board {
-        car: &mut car,
-        vision: &mut vision,
-        p: &p,
-        cfg,
-        t,
-        last: None,
-        queued: None,
-        history: Vec::new(),
-        last_serial: 0,
-        discard: true,
-        braked: false,
-        hold_pivot: false,
-        brake_latched: false,
-        target: None,
-        holding: false,
-        cycle: 0,
-    };
-    let run = (|| -> Result<()> {
-        board.stationary()?;
-        let first = board.encoders()?;
-        Tracker::new(p.counts, first)?;
-        if let Some(j) = board.joints() {
-            println!("TEN_INITIAL joints={j:?}");
+fn settle_wheels(car: &mut Car, odom: &mut EncoderOdom, start: Instant) -> io::Result<()> {
+    car.brake()?;
+    for _ in 0..6 {
+        car.wait(20)?;
+        if let Ok((_, counts)) = car.m.counts() {
+            odom.observe(us(start), counts);
+            if odom.stopped() {
+                return Ok(());
+            }
         }
-        board.home()?;
-        execute(&mut board, &route, &p)
+    }
+    Ok(())
+}
+
+fn execute_pick(
+    car: &mut Car,
+    odom: &mut EncoderOdom,
+    cfg: Config,
+    t: Tune,
+    start: Instant,
+) -> io::Result<()> {
+    settle_wheels(car, odom, start)?;
+    let g = cfg.grab;
+    let a = cfg.arm;
+    let (l, r) = super::super::grab_turn_wheels(g.grab_turn_speed, g.grab_turn_direction);
+    for _ in 0..g.grab_turn_count {
+        car.pulse(l, r, g.grab_turn_ms, g.grab_turn_gap_ms)?;
+    }
+    settle_wheels(car, odom, start)?;
+    println!(
+        "REACH {} x={:.0} y={:.0} yaw={:.1}",
+        us(start),
+        odom.pose.p.x * 1000.0,
+        odom.pose.p.y * 1000.0,
+        odom.pose.yaw.to_degrees()
+    );
+    {
+        let arm = car.arm()?;
+        arm.set_angle(2, a.id2_angle_open, t.down_ms);
+        arm.set_angle(0, a.servo0_grab, t.down_ms);
+        arm.set_angle(1, a.servo1_grab, t.down_ms);
+    }
+    car.wait((t.down_ms + t.pad_ms) as u64)?;
+    println!("CLOSE {}", us(start));
+    car.arm()?.set_angle(2, a.id2_angle_close, t.close_ms);
+    car.wait((t.close_ms + t.pad_ms) as u64)?;
+    println!("LIFT {}", us(start));
+    {
+        let arm = car.arm()?;
+        arm.set_angle(0, a.servo0_lift, t.lift_ms);
+        arm.set_angle(1, a.servo1_lift, t.lift_ms);
+    }
+    car.wait((t.lift_ms + t.pad_ms) as u64)?;
+    if let Ok((_, counts)) = car.m.counts() {
+        odom.sync_stationary(us(start), counts);
+    }
+    Ok(())
+}
+
+fn execute_release(
+    car: &mut Car,
+    odom: &mut EncoderOdom,
+    cfg: Config,
+    t: Tune,
+    start: Instant,
+    deposited_after: u32,
+) -> io::Result<()> {
+    settle_wheels(car, odom, start)?;
+    println!("OPEN {}", us(start));
+    car.arm()?.set_angle(2, cfg.arm.id2_angle_open, t.open_ms);
+    car.wait((t.open_ms + t.pad_ms) as u64)?;
+    println!(
+        "RELEASE_CYCLE {} ten={} verify_bottom_impact_in_video",
+        us(start),
+        deposited_after
+    );
+    if deposited_after < TARGET_BALLS {
+        let arm = car.arm()?;
+        arm.set_angle(0, cfg.arm.servo0_ready, t.lift_ms.min(500));
+        arm.set_angle(1, cfg.arm.servo1_ready, t.lift_ms.min(500));
+        arm.set_angle(2, cfg.arm.id2_angle_open, t.open_ms.min(500));
+        car.wait((t.lift_ms.min(500) + t.pad_ms) as u64)?;
+    }
+    if let Ok((_, counts)) = car.m.counts() {
+        odom.sync_stationary(us(start), counts);
+    }
+    Ok(())
+}
+
+fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
+    const FULL: u64 = 4096;
+    phase_changed
+        || index < FULL
+        || !matches!(action, HuntAction::Drive(..) | HuntAction::Brake)
+        || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
+}
+
+pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
+    println!(
+        "TEN_START field={FIELD} rule={RULE:?} mode=visual-kalman balls={TARGET_BALLS} bin_prior_mm=({},{})",
+        t.bin_forward_mm, t.bin_left_mm
+    );
+    preflight(t, cfg)?;
+    let mut vision = Vision::open(t, start)?;
+    let mut car = Car::open(t, cfg, start, true)?;
+    println!("TRIAL_CLOCK unlimited");
+
+    let run_result = (|| -> io::Result<(u32, u64)> {
+        home_arm(&mut car, cfg, t, (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)?;
+        let mut odom = EncoderOdom::new(t, cfg.motor.ppr);
+        if let Ok((_, counts)) = car.m.counts() {
+            odom.observe(us(start), counts);
+        }
+        let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS);
+        let mut last_phase = ctrl.phase;
+        let mut index = 0u64;
+
+        loop {
+            car.check()?;
+            let skip_yolo = ctrl.skip_yolo_for_close_bin();
+            let image = vision.next(skip_yolo, !skip_yolo, || {
+                car.brake()?;
+                ctrl.on_camera_braked();
+                Ok(())
+            })?;
+            let now = us(start);
+            let (ds, dyaw) = match car.m.counts() {
+                Ok((_, counts)) => odom.observe(now, counts),
+                Err(_) => (0.0, 0.0),
+            };
+            let frame = SensorFrame {
+                stamp_us: image.stamp,
+                now_us: now,
+                w: image.w,
+                h: image.h,
+                balls: &image.boxes,
+                red: image.red,
+                pose: odom.pose,
+                speed: odom.speed,
+                omega: odom.omega,
+                stopped: odom.stopped(),
+                step_ds: ds,
+                step_dyaw: dyaw,
+            };
+            let action = ctrl.step(frame);
+            let phase_changed = ctrl.phase != last_phase;
+            if phase_changed {
+                println!(
+                    "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) bin=({:.2},{:.2},conf={})",
+                    now,
+                    last_phase,
+                    ctrl.phase,
+                    ctrl.deposited,
+                    TARGET_BALLS,
+                    ctrl.balls.active_count(),
+                    ctrl.balls.confirmed_count(),
+                    ctrl.bin.pos.x,
+                    ctrl.bin.pos.y,
+                    ctrl.bin.confirmed
+                );
+                last_phase = ctrl.phase;
+            }
+            if index == 4096 {
+                println!("TRACE_SAMPLED {} routine_frames_only", now);
+            }
+            if log_hunt_frame(index, phase_changed, action) {
+                let (cx, a) = image.red.map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
+                println!(
+                    "H {} {:?} {}/{} n={} map={} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
+                    now,
+                    ctrl.phase,
+                    ctrl.deposited,
+                    TARGET_BALLS,
+                    image.boxes.len(),
+                    ctrl.balls.active_count(),
+                    cx,
+                    a,
+                    odom.pose.p.x * 1000.0,
+                    odom.pose.p.y * 1000.0,
+                    odom.pose.yaw.to_degrees(),
+                    odom.speed,
+                    odom.omega,
+                    action
+                );
+            }
+            index += 1;
+            car.check()?;
+
+            match action {
+                HuntAction::Drive(l, r) => car.m.drive(l, r),
+                HuntAction::Brake => car.brake()?,
+                HuntAction::Pick => {
+                    execute_pick(&mut car, &mut odom, cfg, t, start)?;
+                    ctrl.after_pick(odom.pose, us(start));
+                    last_phase = ctrl.phase;
+                }
+                HuntAction::Release => {
+                    let next_dep = ctrl.deposited + 1;
+                    execute_release(&mut car, &mut odom, cfg, t, start, next_dep)?;
+                    let shift = ctrl.after_release(odom.pose, us(start));
+                    odom.correct_position(shift);
+                    last_phase = ctrl.phase;
+                    if ctrl.phase == Phase::Complete {
+                        return Ok((ctrl.deposited, index));
+                    }
+                }
+                HuntAction::Done => return Ok((ctrl.deposited, index)),
+            }
+        }
     })();
+
     car.stop();
-    run.map_err(err)
+    let (deposited, frames) = run_result?;
+    println!(
+        "TEN_DONE {} actions={} deposited={}/{} frames={}",
+        us(start),
+        deposited,
+        deposited,
+        TARGET_BALLS,
+        frames
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn config() -> (Tune, Config) {
-        let mut t = Tune::parse(include_str!("../../../params.toml")).unwrap();
-        t.far = 90;
-        t.carry = 84;
-        let mut cfg = Config::default();
-        cfg.motor.min_speed = 22;
-        cfg.motor.speed_scale = 50;
-        cfg.motor.ppr = 4680;
-        (t, cfg)
-    }
 
     #[test]
-    fn selected_route_and_tuning() {
-        let (t, c) = config();
-        preflight(t, c).unwrap();
-        let p = Profile::new(t, c, 360).unwrap();
-        assert_eq!(p.opt.max_frames, Options::TRACKED_FRAMES);
-        let Approach::Guarded(profile) = p.approach else {
-            panic!()
-        };
-        assert_eq!(profile.motion.advance_m, 0.070);
-        let r = course().unwrap();
-        let mut visited = [false; 10];
-        let mut drops = [0; 2];
-        for leg in r.legs().iter().filter(|l| !l.via) {
-            if leg.kind == Kind::Ball {
-                assert!(!visited[leg.id]);
-                visited[leg.id] = true;
-            } else {
-                drops[leg.id] += 1;
-            }
-        }
-        assert!(visited.iter().all(|b| *b));
-        if RULE == Rule::Split {
-            assert_eq!(drops, [5, 5]);
-        }
-        assert_eq!(tennis_route::tuning::policy().aim, 0.01052);
-    }
-
-    #[test]
-    fn board_caps_and_signs() {
-        let (t, c) = config();
-        let mut last = 0;
-        for v in 13..=65 {
-            let a = request(v, t, c).unwrap();
-            assert!(a > 0 && a >= last && a <= t.carry.min(t.far));
-            assert_eq!(request(-v, t, c).unwrap(), -a);
-            last = a;
-        }
-        assert_eq!(request(66, t, c).unwrap(), request(65, t, c).unwrap());
-        assert_eq!(request(0, t, c), Ok(0));
-    }
-
-    #[test]
-    fn card_speed_matches_the_command_sent_to_the_esp32() {
-        let (t, c) = config();
-        let m = c.motor;
-        let wire = |v| wheel_pwm(request(v, t, c).unwrap(), m.min_speed, m.speed_scale);
-        for level in 13..=65 {
-            let expected = ((level * 43 + 32) / 65).max(11);
-            assert_eq!((wire(level), wire(-level)), (expected, -expected));
-        }
-        let p = Profile::new(t, c, 360).unwrap();
-        assert!((p.cal.top() - std::f64::consts::PI * 0.062 * 64.5 / 60.).abs() < 1e-9);
-    }
-
-    #[test]
-    fn sensor_coordinates_and_rim_skip_bad_boxes_without_aborting() {
-        let (t, c) = config();
-        for rows in [360, 480] {
-            let sensor = Profile::new(t, c, rows).unwrap().sensor;
-            let mut frame = Image {
-                w: 640,
-                h: i32::from(rows),
-                begin: 10,
-                stamp: 20,
-                timing: Default::default(),
-                red_us: 0,
-                boxes: Vec::new(),
-                red: None,
-            };
-            assert!(observe(sensor, Kind::Ball, &frame)
-                .unwrap()
-                .0
-                .points()
-                .is_empty());
-            assert!(observe(sensor, Kind::Bin, &frame).unwrap().1.is_none());
-            frame.boxes.push(Detection {
-                bbox: crate::detector::Box2d {
-                    x: 320.,
-                    y: f32::from(rows) / 2. + 55.,
-                    w: 50.,
-                    h: 50.,
-                },
-                score: 0.9,
-                ..Default::default()
-            });
-            let (balls, _) = observe(sensor, Kind::Ball, &frame).unwrap();
-            assert_eq!(balls.points().len(), 1);
-            assert!(balls.points()[0].bearing.abs() < 0.002);
-            // Invalid box is skipped instead of killing the run.
-            frame.boxes[0].bbox.w = f32::NAN;
-            assert!(observe(sensor, Kind::Ball, &frame).unwrap().0.points().is_empty());
-            // >10 boxes are truncated by score instead of killing the run.
-            frame.boxes = (0..14)
-                .map(|i| Detection {
-                    bbox: crate::detector::Box2d {
-                        x: 100. + i as f32 * 30.,
-                        y: f32::from(rows) / 2. + 40.,
-                        w: 40.,
-                        h: 40.,
-                    },
-                    score: 0.5 + i as f32 * 0.03,
-                    ..Default::default()
-                })
-                .collect();
-            assert!(observe(sensor, Kind::Ball, &frame).unwrap().0.points().len() <= MAX_POINTS);
-            frame.red = Some(BucketResult {
-                area_ratio: 0.85,
-                cx: 322,
-                cy: 155,
-                x: 32,
-                y: 0,
-                w: 580,
-                h: i32::from(rows),
-            });
-            let rim = observe(sensor, Kind::Bin, &frame).unwrap().1.unwrap();
-            assert_eq!(rim.offset, 2.);
-            assert!((rim.area - 0.85).abs() < 1e-6);
-        }
+    fn visual_kalman_preflight_accepts_valid_profile() {
+        let t = Tune::parse(include_str!("../../../params.toml")).unwrap();
+        let cfg = t.apply(Config::default());
+        assert!(preflight(t, cfg).is_ok());
     }
 }

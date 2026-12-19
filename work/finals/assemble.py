@@ -89,6 +89,7 @@ def assemble(out: Path, field: int = 1, rule: str = "Split"):
         status.write("\n" + (HERE / "encoder/query.rs").read_text())
     dst = robot / "prelim"
     shutil.copy2(HERE / "finals.rs", dst)
+    shutil.copy2(HERE / "hunt.rs", dst)
     shutil.copy2(HERE / "boot_time.rs", dst)
     p = profile["config"]
     tuning = "wait near far pickup bin aim horizon fusion retry slip stage heading delay short map".split()
