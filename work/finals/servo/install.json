@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-19",
+  "delivery": "R09 signed Wi-Fi",
+  "changed_file": "/usr/bin/prelim",
+  "app_revision": 1797664099062209833,
+  "app_sha256": "5f7adf0839d830efe37289b4d56a1906079ca5a450783fbdcd0346f7e6cf5bb9",
+  "previous_app_sha256": "9f9dc5ad006c1668cfcec79b775bb9f594b61dfb1c4f7938617642956f151718",
+  "app_bytes": 1172688,
+  "mode": "manual",
+  "trial_count": 24,
+  "profile_unchanged_during_install": true,
+  "motion_requested": false,
+  "version_readback_verified": true
+}

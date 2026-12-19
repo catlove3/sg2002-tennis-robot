@@ -1,6 +1,6 @@
 # 12 月 19 日 · AKA-00 十球实车程序
 
-原卡已装[左上单桶版](onebin/README.md)，摘要前缀为 `9f9dc5ad006c`。五球在下，车在上，十球全部送入左上桶。轮轴中心距上边 18 厘米，左右各 120 厘米。桶心距上边和左边各 15 厘米。保留 **M 待机**和 22 轮计数。[本次安装记录](onebin/install.json)
+原卡已装[左上单桶机械臂修复版](servo/README.md)，摘要前缀为 `5f7adf0839d8`。[摆位和坐标](onebin/README.md)。五球在下，车在上，十球全部送入左上桶。轮轴中心距上边 18 厘米，左右各 120 厘米。桶心距上边和左边各 15 厘米。保留 **M 待机**，无线更新时为第 24 轮后。[本次安装记录](servo/install.json)
 
 桌面「小车控制」的 **S** 读模式，**V** 读版本，**P** 读计时，**R** 当场执行一次十球任务。**B** 保存上电自动跑，从下次开机起先尝试任务，结束后才启动无线控制。旧版桌面 U 指向初赛包。约 4.7 秒待机、11.1 秒开始接受电脑连接是[旧计时版](release/timing/prelim)的实测数据，审查版尚未实车复测。
 
@@ -107,7 +107,9 @@ git archive 966696a work/finals work/B07/kalman/decision/core/src work/prelim/as
 
 ## 复核和回退
 
-当前单桶版于 12 月 19 日 14:50 仅替换 `/usr/bin/prelim`。系统分区写入 289 个 4 KiB 块，完整回读与临时盘一致，启动分区保持不变。原卡备份和回退工具保存在 Windows 本机的 `%LOCALAPPDATA%\aka00-device\fastboot-20261218` 目录。程序备份 `prelim-before-ten-onebin` 与[上一版](review/prelim)逐字节一致，系统分区备份为 `before-ten-sync-20261219-144708.ext4`。
+原卡已完成无线更新，旧写卡回执只用于核对历史版本。不要直接回写第 23 轮前的分区，先保存最新的日志和配置。
+
+旧单桶版于 12 月 19 日 14:50 仅替换 `/usr/bin/prelim`。系统分区写入 289 个 4 KiB 块，完整回读与临时盘一致，启动分区保持不变。原卡备份和回退工具保存在 Windows 本机的 `%LOCALAPPDATA%\aka00-device\fastboot-20261218` 目录。程序备份 `prelim-before-ten-onebin` 与[上一版](review/prelim)逐字节一致，系统分区备份为 `before-ten-sync-20261219-144708.ext4`。
 
 仅当系统分区仍与[本次回执](onebin/install.json)的回读摘要一致时，才可在关机取卡并插入原读卡器后，从上述目录的管理员 PowerShell 运行 `.\InstallTenOneBin.ps1 -Action Restore`。确认新生成的 `ten-onebin-*.log` 末行为 `COMPLETE` 后，用 `.\CameraKernel.ps1 -Action Eject` 弹出。开过机后如分区有变化，先备份最新分区，在副本里只还原程序，核验后再写回，保留日志、配对和标定。旧的 `InstallTenReview.ps1` 对应[双桶版安装](review/install.json)。
 
