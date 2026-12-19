@@ -1,17 +1,18 @@
 //! Map-free visual + dual-Kalman 10-ball race runner for SG2002 hardware
-//! (dual red buckets on left & right corners of the starting baseline).
+//! (universal single red bucket at any arena location, arbitrary robot start).
 //!
-//! Replaces the static table-driven route (`33133.csv`) with live YOLO ball
-//! detection, multi-region red-bucket segmentation, cumulative `GET_ENCODER`
-//! odometry, world-frame multi-ball + dual-red-bucket 2D Kalman tracking,
-//! path-optimal nearest/unobstructed bucket choice, controlled outbound chase,
-//! full-speed straight-dash return, and bucket-safe high-arm release.
+//! Replaces static table-driven routes with live YOLO ball detection,
+//! multi-region red-bucket segmentation, cumulative `GET_ENCODER` odometry,
+//! self-adapting 2.4 m arena bounds, world-frame multi-ball + multi-hypothesis
+//! single-red-bucket 2D Kalman tracking, controlled outbound chase, full-speed
+//! straight-dash return, bucket-safe high-arm release, and optional Round-2
+//! zero-recompile `/root/phase2-inbox/prior.toml` soft prior.
 #[path = "hunt.rs"]
 mod hunt;
 
 use super::*;
 use hunt::{
-    BinSide, EncoderOdom, HuntAction, HuntController, Phase, PriorPlan, SensorFrame, TARGET_BALLS,
+    EncoderOdom, HuntAction, HuntController, Phase, PriorPlan, SensorFrame, TARGET_BALLS,
 };
 use tennis_route::course::Rule;
 
@@ -176,7 +177,10 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
     const FULL: u64 = 4096;
     phase_changed
         || index < FULL
-        || !matches!(action, HuntAction::Drive(..) | HuntAction::Brake)
+        || !matches!(
+            action,
+            HuntAction::Drive(..) | HuntAction::Pulse(..) | HuntAction::Brake
+        )
         || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
 }
 
@@ -198,10 +202,10 @@ fn load_runtime_prior() -> Option<PriorPlan> {
         return None;
     }
     println!(
-        "TEN_PRIOR balls={} left_bin={:?} right_bin={:?} order_m={:.2}",
+        "TEN_PRIOR balls={} bin={:?} exact_arena={} order_m={:.2}",
         plan.balls.len(),
-        plan.left_bin,
-        plan.right_bin,
+        plan.bin,
+        plan.exact_arena.is_some(),
         plan.order_bonus_m.unwrap_or(0.65)
     );
     Some(plan)
@@ -209,7 +213,7 @@ fn load_runtime_prior() -> Option<PriorPlan> {
 
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     println!(
-        "TEN_START field={FIELD} mode=visual-kalman-dual-red balls={TARGET_BALLS} bins=left-red,right-red"
+        "TEN_START field={FIELD} mode=visual-kalman-single-red balls={TARGET_BALLS} bins=single-red"
     );
     sync_race_log();
     preflight(t, cfg)?;
@@ -280,24 +284,18 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
-            let prev_left_conf = ctrl.bins.left.confirmed;
-            let prev_right_conf = ctrl.bins.right.confirmed;
+            let prev_bin_conf = ctrl.bins.confirmed_pos().is_some();
+            let prev_bin_anch = ctrl.bins.is_anchored();
             let action = ctrl.step(&frame);
-            if !prev_left_conf && ctrl.bins.left.confirmed {
-                let p = ctrl.bins.left.pos;
-                println!(
-                    "TEN_BIN_LOCK {now} side=Left forward_mm={:.0} left_mm={:.0}",
-                    p.x * 1000.0,
-                    p.y * 1000.0
-                );
-            }
-            if !prev_right_conf && ctrl.bins.right.confirmed {
-                let p = ctrl.bins.right.pos;
-                println!(
-                    "TEN_BIN_LOCK {now} side=Right forward_mm={:.0} left_mm={:.0}",
-                    p.x * 1000.0,
-                    p.y * 1000.0
-                );
+            if let Some(p) = ctrl.bins.confirmed_pos() {
+                if !prev_bin_conf || (!prev_bin_anch && ctrl.bins.is_anchored()) {
+                    println!(
+                        "TEN_BIN_LOCK {now} anchored={} forward_mm={:.0} left_mm={:.0}",
+                        ctrl.bins.is_anchored(),
+                        p.x * 1000.0,
+                        p.y * 1000.0
+                    );
+                }
             }
 
             let phase_changed = ctrl.phase != last_phase;
@@ -315,9 +313,10 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                         }
                     }
                 }
-                let bp = ctrl.active_bin_goal();
+                let bp = ctrl.active_bin_goal().unwrap_or_default();
+                let bin_conf = ctrl.bins.confirmed_pos().is_some();
                 println!(
-                    "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) side={:?} bin=({:.2},{:.2},conf={})",
+                    "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) bin=({:.2},{:.2},conf={},anch={})",
                     now,
                     last_phase,
                     ctrl.phase,
@@ -325,10 +324,10 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     TARGET_BALLS,
                     ctrl.balls.active_count(),
                     ctrl.balls.confirmed_count(),
-                    ctrl.active_bin_side(),
                     bp.x,
                     bp.y,
-                    ctrl.bins.active_slot().confirmed
+                    bin_conf,
+                    ctrl.bins.is_anchored()
                 );
                 last_phase = ctrl.phase;
             }
@@ -337,12 +336,17 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             }
             if log_hunt_frame(index, phase_changed, action) {
                 let (cx, a) = ctrl.active_red().map_or((-1, 0.0), |r| (r.cx, r.area_ratio));
-                let side_tag = match ctrl.active_bin_side() {
-                    BinSide::Left => 'L',
-                    BinSide::Right => 'R',
+                let bin_tag = if ctrl.bins.is_anchored() {
+                    'A'
+                } else if ctrl.bins.confirmed_pos().is_some() {
+                    'C'
+                } else if ctrl.active_bin_goal().is_some() {
+                    'P'
+                } else {
+                    '?'
                 };
                 println!(
-                    "H {} {:?} {}/{} n={} map={} bin={side_tag} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
+                    "H {} {:?} {}/{} n={} map={} bin={bin_tag} red=({},{:.3}) pose=({:.0},{:.0},{:.1}) v={:.2} w={:.2} {:?}",
                     now,
                     ctrl.phase,
                     ctrl.deposited,
@@ -367,19 +371,23 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     let scale = ctrl.drive_scale(l, r, odom.pose);
                     car.m.drive_scaled(l, r, scale);
                 }
+                HuntAction::Pulse(l, r, ms) => car.pulse(l, r, u64::from(ms), 0)?,
                 HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);
                     if held {
-                        let dest = ctrl.active_bin_goal();
-                        println!(
-                            "TEN_ROUTE {} side={:?} range_mm={:.0} confirmed={}",
-                            us(start),
-                            ctrl.active_bin_side(),
-                            (dest - odom.pose.p).norm() * 1000.0,
-                            ctrl.bins.active_slot().confirmed
-                        );
+                        if let Some(dest) = ctrl.active_bin_goal() {
+                            println!(
+                                "TEN_ROUTE {} range_mm={:.0} confirmed={} anchored={}",
+                                us(start),
+                                (dest - odom.pose.p).norm() * 1000.0,
+                                ctrl.bins.confirmed_pos().is_some(),
+                                ctrl.bins.is_anchored()
+                            );
+                        } else {
+                            println!("TEN_ROUTE {} scan_360=true", us(start));
+                        }
                     }
                     last_phase = ctrl.phase;
                 }
