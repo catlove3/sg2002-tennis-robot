@@ -1,0 +1,31 @@
+{
+  "base_commit": "26c3bdc072ed244d69c432153b550f7fc77891b4",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "1cf33de899e49bffccba8564faafe1708b5189e75545a24b37c6722ebb5af873",
+  "host_tests": {
+    "core": 136,
+    "app": 176,
+    "uart": 3
+  },
+  "ten_ball_simulation": {
+    "scenarios": 40,
+    "completed": 40,
+    "deposited": 400,
+    "median_seconds": 199.2
+  },
+  "regressions": [
+    "empty_jaw_keeps_the_ball_in_play_and_only_a_grip_starts_return",
+    "trial_33_centered_full_bucket_releases_instead_of_reversing"
+  ],
+  "physical_trial": false,
+  "qemu_c906": {
+    "before": "P2_WIFI_FAIL Not a directory",
+    "only_inode_371": "P2_WIFI_CHECK_OK",
+    "updated": "P2_WIFI_CHECK_OK",
+    "mode": "manual",
+    "count": 33,
+    "config_check": 0,
+    "network_device": false
+  }
+}

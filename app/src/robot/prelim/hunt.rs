@@ -978,9 +978,14 @@ impl HuntController {
     }
 
     /// Called right after the arm completes a pick cycle.
-    pub(super) fn after_pick(&mut self, pose: Pose, now_us: u64) {
-        let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
-        self.balls.clear_near(grab_pt, 0.22);
+    pub(super) fn after_pick(&mut self, pose: Pose, now_us: u64, held: bool) {
+        self.phase = if held {
+            let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
+            self.balls.clear_near(grab_pt, 0.22);
+            Phase::ReturnToBin
+        } else {
+            Phase::SeekBall
+        };
         self.tracker.reset();
         self.estimate = None;
         self.preview = 0.0;
@@ -996,7 +1001,6 @@ impl HuntController {
         self.creep_stall_frames = 0;
         self.last_fine_pivot = false;
         self.bin.visible = None;
-        self.phase = Phase::ReturnToBin;
         self.phase_start_us = now_us;
         self.phase_dist = 0.0;
     }
@@ -1775,20 +1779,6 @@ impl HuntController {
             let near = r.area_ratio >= cfg.area_brake;
             let at_bin = r.area_ratio >= cfg.area_deposit;
 
-            // Overshoot protection if we rolled too close to the bucket rim.
-            let too_close_bin = r.area_ratio >= (cfg.area_deposit * 1.15).min(0.96);
-            if too_close_bin && self.backup_frames < 12 {
-                let p_back = v.pose.p - Point::polar(0.10, v.pose.yaw);
-                if self.bounds.wall_margin(p_back) >= 0.18 && !self.balls.ball_behind(v.pose, 0.28)
-                {
-                    self.backup_frames = self.backup_frames.saturating_add(1);
-                    self.brake_frames = 0;
-                    self.reset_align();
-                    return self.steer(-self.cfg.chassis.backward_speed.min(20), 0);
-                }
-            }
-            self.backup_frames = 0;
-
             let settle_ok = self.brake_frames >= 2
                 && v.speed.abs() <= 0.015
                 && v.omega.abs() <= 0.06
@@ -2258,11 +2248,12 @@ deposit_milli = 850
                 HuntAction::Drive(l, r) => cmd = (l, r),
                 HuntAction::Pick => {
                     cmd = (0, 0);
-                    if world.try_pick() {
+                    let held = world.try_pick();
+                    if held {
                         picks += 1;
                     }
                     odom.sync_stationary(world.now_us, world.ticks);
-                    ctrl.after_pick(odom.pose, world.now_us);
+                    ctrl.after_pick(odom.pose, world.now_us, held);
                 }
                 HuntAction::Release => {
                     cmd = (0, 0);
@@ -2345,6 +2336,63 @@ deposit_milli = 850
     }
 
     #[test]
+    fn empty_jaw_keeps_the_ball_in_play_and_only_a_grip_starts_return() {
+        let (t, mut cfg) = test_tune_and_cfg(0, 240);
+        cfg.arm.id2_angle_open = 140.0;
+        cfg.arm.id2_angle_close = 40.0;
+        cfg.arm.grab_close_tolerance_deg = 15.0;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let pose = Pose::default();
+        let grasp = Point::new(GRAB_REACH_M, 0.0);
+        ctrl.balls.tracks[0].active = true;
+        ctrl.balls.tracks[0].hits = 3;
+        ctrl.balls.tracks[0].pos = grasp;
+        for (pulse, expected) in [
+            (Some(800), Phase::SeekBall),
+            (None, Phase::SeekBall),
+            (Some(1167), Phase::ReturnToBin),
+        ] {
+            let held = matches!(
+                crate::arm::verified_grip(pulse, &cfg.arm),
+                crate::arm::GrabVerdict::Held { .. }
+            );
+            ctrl.after_pick(pose, 1_000_000, held);
+            assert_eq!(ctrl.phase, expected);
+            assert_eq!(ctrl.balls.tracks[0].active, !held);
+            assert_eq!(ctrl.deposited, 0);
+        }
+    }
+
+    #[test]
+    fn trial_33_centered_full_bucket_releases_instead_of_reversing() {
+        let (t, mut cfg) = test_tune_and_cfg(0, 240);
+        cfg.bucket.area_deposit = 0.90;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let pose = Pose {
+            p: Point::new(-0.072, -1.352),
+            yaw: 178.4_f64.to_radians(),
+        };
+        ctrl.bin.pos = Point::new(-0.353, -1.344);
+        ctrl.bin.confirmed = true;
+        ctrl.after_pick(pose, 70_000_000, true);
+        let bucket = [BucketResult {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 360,
+            cx: 320,
+            cy: 180,
+            area_ratio: 0.993,
+        }];
+        let mut frame = bin_frame(pose, &bucket);
+        for action in [HuntAction::Brake, HuntAction::Brake, HuntAction::Release] {
+            frame.now_us += 60_000;
+            frame.stamp_us = frame.now_us;
+            assert_eq!(ctrl.step(&mut frame), action);
+        }
+    }
+
+    #[test]
     fn corner_bin_wins_over_a_larger_red_door_on_either_side() {
         for sign in [-1.0_f64, 1.0] {
             let (t, cfg) = test_tune_and_cfg(0, 240);
@@ -2353,7 +2401,7 @@ deposit_milli = 850
                 p: Point::new(1.0, 0.0),
                 yaw: sign * 148_f64.to_radians(),
             };
-            ctrl.after_pick(pose, 20_000_000);
+            ctrl.after_pick(pose, 20_000_000, true);
             let mut mask = vec![0u8; 320 * 360];
             let mut regions = Vec::new();
             let mirror = |cx: i32| (320 + sign as i32 * (cx - 320)) as usize / 2;
@@ -2393,7 +2441,7 @@ deposit_milli = 850
             p: Point::new(0.311, 0.475),
             yaw: (-165.4_f64).to_radians(),
         };
-        ctrl.after_pick(pose, 20_000_000);
+        ctrl.after_pick(pose, 20_000_000, true);
         // Trial 32 recorded centroid and area only. Test several possible widths.
         for (cx, area) in [(320, 0.012), (315, 0.100), (327, 0.124), (323, 0.215)] {
             for w in [64, 110, 200, 300] {

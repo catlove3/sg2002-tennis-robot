@@ -302,7 +302,7 @@ fn pulse_to_angle(pulse: i32, cfg: &config::ArmConfig) -> f32 {
     ((pulse - cfg.pulse_min) as f32 / span) * cfg.angle_max
 }
 
-fn verified_grip(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
+pub(crate) fn verified_grip(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
     // Open or past the open stop is not evidence of a ball. Allow one
     // quantisation step for the degree -> integer pulse conversion.
     if let Some(pulse) = read {

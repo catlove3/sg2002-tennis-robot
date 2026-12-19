@@ -81,7 +81,7 @@ fn execute_pick(
     cfg: Config,
     t: Tune,
     start: Instant,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     settle_wheels(car, odom, start)?;
     let g = cfg.grab;
     let a = cfg.arm;
@@ -114,10 +114,16 @@ fn execute_pick(
         arm.set_angle(1, a.servo1_lift, t.lift_ms);
     }
     car.wait((t.lift_ms + t.pad_ms) as u64)?;
+    let grip = crate::arm::verified_grip(car.arm()?.query_position(2), &a);
+    println!("TEN_GRIP {} {grip:?}", us(start));
+    let held = matches!(grip, crate::arm::GrabVerdict::Held { .. });
+    if !held {
+        home_arm(car, cfg, t, (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64)?;
+    }
     if let Ok((_, counts)) = car.m.counts() {
         odom.sync_stationary(us(start), counts);
     }
-    Ok(())
+    Ok(held)
 }
 
 fn execute_release(
@@ -274,8 +280,8 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 HuntAction::Drive(l, r) => car.m.drive(l, r),
                 HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
-                    execute_pick(&mut car, &mut odom, cfg, t, start)?;
-                    ctrl.after_pick(odom.pose, us(start));
+                    let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
+                    ctrl.after_pick(odom.pose, us(start), held);
                     last_phase = ctrl.phase;
                 }
                 HuntAction::Release => {
