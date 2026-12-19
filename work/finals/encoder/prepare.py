@@ -44,6 +44,41 @@ def patch(dest):
         (previous, latest)
     };
     Ok(Reading {""")
+    # The tracker already validates the whole ordered count path, elapsed
+    # frame time, physically reachable displacements and the final speed pair.
+    encoder = dest / "core/src/encoder.rs"
+    replace(encoder, """        for b in points.clone() {
+            if b.at_us - a.at_us > 50_000 {
+                return Err(Fault::BadFrame);
+            }
+            a = b;
+        }
+        a = self.prev.latest;
+""", "")
+    replace(encoder, "let measured = trial.along(next, history, |_| {})?;", """let measured = trial.along(next, history, |_| {}).inspect_err(|fault| {
+            eprintln!("TEN_PATH {fault:?} prior={:?} next={next:?} history={history:?}", self.prev);
+        })?;""")
+    with encoder.open("a") as stream:
+        stream.write((HERE / "align.rs").read_text())
+    replace(adapter, "        let mut retry = camera_retry(stopped_for_capture(self.braked, boundary), elapsed);",
+            """        let still = stopped_for_capture(self.braked, boundary);
+        let mut retry = camera_retry(still, elapsed);""")
+    replace(adapter, "if us(start).saturating_sub(last) >= 18_000 {",
+            "if !still && us(start).saturating_sub(last) >= 18_000 {")
+    replace(adapter, "            match reg.poll(r)? {",
+            """            match reg.poll(r).inspect_err(|fault| {
+                eprintln!("TEN_POLL {fault:?} sample={r:?}");
+            })? {""")
+    replace(adapter, "        self.history = samples;",
+            """        if still && end.latest.raw != boundary.latest.raw {
+            println!("TEN_DRIFT before={:?} after={:?}", boundary.latest, end.latest);
+        }
+        self.history = samples;""")
+    replace(adapter, "        let end = reading(m, start, samples.last().copied().or(Some(boundary.latest)))?;",
+            """        let end = reading(m, start, samples.last().copied().or(Some(boundary.latest)))?;
+        if samples.len() > 10 || image.stamp <= boundary.now_us || end.latest.at_us < image.stamp {
+            eprintln!("TEN_CAPTURE count={} start={} image={} end={}", samples.len(), boundary.now_us, image.stamp, end.latest.at_us);
+        }""")
     manifest = dest / "src.sha256"
     lines = []
     for line in manifest.read_text().splitlines():

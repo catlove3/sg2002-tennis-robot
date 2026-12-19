@@ -1,21 +1,23 @@
 {
-  "job": 43983,
+  "job": 43984,
   "base_commit": "03ffbf1d01760a42970811521d842ce918c27928",
-  "source_sha256": "c17073d532969a779aee4fc0027946c91f7c25fa2701c8444c3e49ed9f1771e9",
+  "source_sha256": "e29d84f4ca7bb1eb7e555ac579572808604d9e97ea8d9b918c3361e79ea6ae4c",
   "host_tests": {
-    "core": 136,
+    "core": 137,
     "app": 183,
     "uart": 10
   },
   "c906_tests": {
-    "core": 136,
+    "core": 137,
     "finals": 14
   },
   "encoder_tests": [
     "ten_paired_encoder_payload",
-    "encoder_recovers_once_only_across_a_valid_status_reply"
+    "encoder_recovers_once_only_across_a_valid_status_reply",
+    "delayed_camera_keeps_real_travel_and_current_velocity"
   ],
   "route": "33133.csv",
   "rule": "Left",
-  "field": 1
+  "field": 1,
+  "previous_release": "9f9858c7db96ff2c6bad32a3386d8e2eca0d78b7"
 }
