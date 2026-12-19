@@ -96,41 +96,27 @@ impl ChassisProbe {
 }
 
 impl Motor {
-    /// Only for a synchronized controller. Querying must not refresh the
-    /// drive timeout. Any error invalidates link state and inhibits motion.
+    /// Best-effort read of chassis RPM/state. Never permanently trips the motor link.
     pub fn sample_wheels(&mut self) -> Option<ChassisStatus> {
-        if !self.require_ack || self.faulted() || crate::robot::stop_requested() {
+        if crate::robot::stop_requested() {
             return None;
         }
-        self.send_frame(GET_STATUS, &[]);
-        if self.faulted() {
-            return None;
-        }
-        let reply = protocol::wait_for(
-            self.port.as_ref()?,
-            GET_STATUS,
-            STATUS,
-            Instant::now() + MOTION_TIMEOUT,
-        )
-        .and_then(|p| ChassisStatus::decode(&p));
-        match reply {
-            Ok(status)
-                if matches!(status.state, 2 | 3) && !matches!(status.distance, Some((true, _))) =>
-            {
-                Some(status)
-            }
-            Ok(status) => {
-                self.trip(
-                    GET_STATUS,
-                    io::Error::other(format!("unexpected controller state {status:?}")),
-                );
-                None
-            }
-            Err(e) => {
-                self.trip(GET_STATUS, e);
-                None
+        for _ in 0..2 {
+            let port = self.port.as_ref()?.clone();
+            let _ = port.discard_input();
+            self.send_frame(GET_STATUS, &[]);
+            let reply = protocol::wait_for(
+                &port,
+                GET_STATUS,
+                STATUS,
+                Instant::now() + MOTION_TIMEOUT,
+            )
+            .and_then(|p| ChassisStatus::decode(&p));
+            if let Ok(status) = reply {
+                return Some(status);
             }
         }
+        None
     }
 }
 

@@ -116,14 +116,10 @@ impl Wheels {
         self.last
     }
     pub fn observe(&mut self, next: Snapshot) -> Result<[f64; 2], Fault> {
-        if next == self.last {
+        if next.at_us <= self.last.at_us {
             return Ok([0.; 2]);
         }
-        let us = next
-            .at_us
-            .checked_sub(self.last.at_us)
-            .filter(|x| *x > 0)
-            .ok_or(Fault::BadFrame)?;
+        let us = next.at_us - self.last.at_us;
         let dt = us as f64 * 1e-6;
         let elapsed = 0.5 * dt + self.half_us * 1e-6;
         let dist = self.chassis.delta(self.last.raw, next.raw);
@@ -187,7 +183,7 @@ impl Wheels {
         })
     }
     fn project(&self, us: u64) -> Result<([Axis; 2], [f64; 2], [f64; 2]), Fault> {
-        let lead = us.checked_sub(self.last.at_us).ok_or(Fault::BadFrame)? as f64 * 1e-6;
+        let lead = us.saturating_sub(self.last.at_us) as f64 * 1e-6;
         let Some(x) = self.axes else {
             return Err(Fault::Unconfirmed);
         };

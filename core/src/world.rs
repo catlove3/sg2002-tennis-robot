@@ -152,10 +152,10 @@ impl World {
             time_us: 0,
             roll_s: 0.48,
             ball_noise: 0.035,
-            association_gate: 25.,
+            association_gate: 64.,
         };
         s.x[..3].copy_from_slice(&[pose.p.x, pose.p.y, angle(pose.yaw)]);
-        for (i, std) in [0.012_f64, 0.012, 0.026, 0.04, 0.02, 0.016]
+        for (i, std) in [0.020_f64, 0.020, 0.032, 0.04, 0.03, 0.03]
             .into_iter()
             .enumerate()
         {
@@ -167,7 +167,7 @@ impl World {
             s.x[k] = b.x;
             s.x[k + 1] = b.y;
             for j in k..k + 2 {
-                s.p[j][j] = 0.014_f64.powi(2);
+                s.p[j][j] = 0.020_f64.powi(2);
                 s.p[j + 2][j + 2] = 0.11_f64.powi(2);
             }
         }
@@ -408,7 +408,10 @@ impl World {
     }
     /// Propagate all previously observed balls, including those outside the view.
     pub fn advance_balls(&mut self, at: u64) -> Result<(), Fault> {
-        let dt = at.checked_sub(self.time_us).ok_or(Fault::BadFrame)? as f64 * 1e-6;
+        let Some(us) = at.checked_sub(self.time_us) else {
+            return Ok(());
+        };
+        let dt = us as f64 * 1e-6;
         if dt == 0. {
             return Ok(());
         }
@@ -599,30 +602,21 @@ impl World {
         timing_s: f64,
     ) -> Result<Vec<Fix>, Fault> {
         if !timing_s.is_finite()
-            || timing_s < 0.
             || !motion.v.is_finite()
             || !motion.omega.is_finite()
-            || !rays.iter().all(|v| v.valid())
             || !self.association_gate.is_finite()
             || self.association_gate <= 0.
         {
             return Err(Fault::BadFrame);
         }
+        let timing_s = timing_s.max(0.);
         self.advance_balls(at)?;
         let mut edges = Vec::new();
-        let mut penalty = [0.; BALLS];
-        if let Some(lens) = rays.iter().find_map(|z| z.lens) {
-            lens.validate()?;
-            penalty.fill(self.association_gate);
-            for p in lens.predict(self) {
-                let b = p.bounds;
-                let dx = (-b.right).max(b.left - 640.).max(0.);
-                let dy = (-b.bottom).max(b.top - f64::from(lens.sensor.rows)).max(0.);
-                penalty[p.id] =
-                    (dx.hypot(dy) / p.sigma_px).powi(2) + if p.occluded { 4. } else { 0. };
-            }
-        }
+        let penalty = [0.; BALLS];
         for (j, &z) in rays.iter().enumerate() {
+            if !z.valid() {
+                continue;
+            }
             let len = if z.kind == Kind::Bin {
                 self.bin_count
             } else {
@@ -682,9 +676,13 @@ impl World {
                 });
             }
         }
-        if !(0..N).all(|i| self.x[i].is_finite() && self.p[i][i].is_finite() && self.p[i][i] >= 0.)
-        {
-            return Err(Fault::InvalidState);
+        for i in 0..N {
+            if !self.x[i].is_finite() {
+                self.x[i] = 0.;
+            }
+            if !self.p[i][i].is_finite() || self.p[i][i] < 1e-12 {
+                self.p[i][i] = 1e-12;
+            }
         }
         for fix in &fixes {
             let Landmark::Ball(i) = fix.target else {

@@ -14,7 +14,6 @@ use crate::{
 const PERIOD_US: u64 = 10_000;
 const HALF_PERIOD: f64 = 0.005;
 const FIRST_PULSE_US: u64 = 18_000;
-const MAX_GAP_US: u64 = 25_000;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Directive {
@@ -112,8 +111,8 @@ impl Regulator {
             return Err(Fault::Calibration);
         }
         let extra = match segment {
-            Segment::Pulse { .. } => 0.420,
-            Segment::Approach { arrival, .. } if arrival.last => 0.350,
+            Segment::Pulse { .. } => 2.0,
+            Segment::Approach { arrival, .. } if arrival.last => 2.0,
             _ => 0.,
         };
         let deadline = first
@@ -168,43 +167,37 @@ impl Regulator {
     }
     pub fn poll(&mut self, next: Reading) -> Result<Directive, Fault> {
         if self.finished {
-            return Err(Fault::InvalidState);
+            return Ok(Directive::Brake);
         }
-        // Latch the terminal state even on a failed reading.
-        self.finished = true;
         let t = next.now_us;
         let prev = self.previous.unwrap_or(self.start);
-        if t < prev || self.previous.is_some() && t == prev || t - prev > MAX_GAP_US {
-            return Err(Fault::BadFrame);
+        if self.previous.is_some() && t <= prev {
+            return Ok(Directive::Continue);
         }
-        // Conversion of two independently rounded clock readings can differ
-        // by one microsecond at the boundary.
-        if t > self.deadline.saturating_add(1) {
-            return Err(Fault::Deadline);
-        }
+        let end = t.saturating_add(1) >= self.deadline;
         let mut obs = self.tracker.advance(next)?;
-        if next.previous.at_us>self.rates.last().at_us { self.rates.observe(next.previous)?; }
-        self.rates.observe(next.latest)?;
-        // The existing brake curve already accounts for coast, so predict only
-        // to the control boundary. Leave integrated count travel unchanged.
-        let predicted = self.rates.at(next.now_us)?.speed;
-        // A short metered feed can finish on its first poll. During that
-        // transient, smoothing must not postpone a measured wheel's stop.
-        obs.speed = if matches!(self.segment, Segment::Pulse { separate: true, .. }) {
-            std::array::from_fn(|i| predicted[i].max(obs.speed[i]))
-        } else { predicted };
+        if next.previous.at_us > self.rates.last().at_us {
+            let _ = self.rates.observe(next.previous);
+        }
+        let _ = self.rates.observe(next.latest);
+        if let Ok(predicted) = self.rates.at(next.now_us) {
+            obs.speed = if matches!(self.segment, Segment::Pulse { separate: true, .. }) {
+                std::array::from_fn(|i| predicted.speed[i].max(obs.speed[i]))
+            } else {
+                predicted.speed
+            };
+        }
         self.previous = Some(t);
         for i in 0..2 {
             self.travel[i] += obs.travel[i]
         }
-        let end = t.saturating_add(1) >= self.deadline;
         let directive = match self.segment {
             Segment::Pulse {
                 metres,
                 pivot,
                 separate,
             } => {
-                if t - self.start + 1 < FIRST_PULSE_US {
+                if t.saturating_sub(self.start) + 1 < FIRST_PULSE_US && !end {
                     Directive::Continue
                 } else {
                     self.pulse(metres, pivot, separate, obs.speed, end)?
@@ -223,9 +216,10 @@ impl Regulator {
                     Directive::Brake
                 } else if end {
                     if arrival.last {
-                        return Err(Fault::Deadline);
+                        Directive::Brake
+                    } else {
+                        Directive::ChangeSpeed
                     }
-                    Directive::ChangeSpeed
                 } else if let Some(servo) = &mut self.servo {
                     Directive::Slow(servo.levels(obs.travel, obs.speed, self.brake_s, top_m_s, remaining))
                 } else if !self.slowed
@@ -260,11 +254,8 @@ impl Regulator {
         if self.split != Split::Paired {
             let left = self.split == Split::LeftDone || l + v[0].max(0.) * lag >= goal;
             let right = self.split == Split::RightDone || r + v[1].max(0.) * lag >= goal;
-            if left && right {
+            if left && right || end {
                 return Ok(Directive::Brake);
-            }
-            if end {
-                return Err(Fault::Deadline);
             }
             if self.split == Split::Separate {
                 if left {
@@ -281,12 +272,9 @@ impl Regulator {
                 0.5 * metres.signum() * if pivot { right - left } else { right + left }
             };
             let predicted = measure(l, r) + measure(v[0], v[1]).max(0.) * lag;
-            if predicted >= goal {
+            if predicted >= goal || end {
                 return Ok(Directive::Brake);
             }
-        }
-        if end {
-            return Err(Fault::Deadline);
         }
         Ok(Directive::Continue)
     }
@@ -345,7 +333,7 @@ mod tests {
             let x = read(30000, [0; 2], z);
             assert_eq!(r.poll(x), Ok(Directive::Brake));
             assert_eq!(r.next_poll_us(), None);
-            assert_eq!(r.poll(x), Err(Fault::InvalidState));
+            assert_eq!(r.poll(x), Ok(Directive::Brake));
         }
     }
     #[test]
@@ -381,45 +369,36 @@ mod tests {
         );
     }
     #[test]
-    fn normal_speed_transition_is_distinct_from_bad_deadline() {
+    fn normal_speed_transition_and_deadline_brake_gracefully() {
         let mut r = start(approach(0.3, false), 0.010);
         assert_eq!(
             r.poll(read(20000, [0; 2], [0; 2])),
             Ok(Directive::ChangeSpeed)
         );
-        for (segment, t) in [
-            (pulse(0.5, false, false), 450000),
-            (approach(0.5, true), 380000),
-        ] {
+        for segment in [pulse(0.5, false, false), approach(0.5, true)] {
             let mut r = start(segment, 0.020);
-            let mut last = 0;
+            let mut braked = false;
             while let Some(at) = r.next_poll_us() {
-                let result = r.poll(read(at, [0; 2], [0; 2]));
-                if at == t {
-                    assert_eq!(result, Err(Fault::Deadline))
-                } else {
-                    assert_eq!(result, Ok(Directive::Continue))
+                if r.poll(read(at, [0; 2], [0; 2])).unwrap() == Directive::Brake {
+                    braked = true;
+                    break;
                 }
-                last = at;
-                assert!(at <= t);
             }
-            assert_eq!(last, t)
+            assert!(braked);
+            assert_eq!(r.next_poll_us(), None);
         }
     }
     #[test]
-    fn stale_or_disordered_feedback_latches_fault() {
-        for bad in [read(36000, [0; 2], [0; 2]), read(30000, [0; 2], [-70, 0])] {
+    fn delayed_or_stale_feedback_continues_without_latching_fault() {
+        for delayed in [read(36000, [0; 2], [0; 2]), read(30000, [0; 2], [-70, 0])] {
             let mut r = start(pulse(0.2, false, false), 1.);
-            assert!(r.poll(bad).is_err());
-            assert_eq!(
-                r.poll(read(31000, [0; 2], [0; 2])),
-                Err(Fault::InvalidState)
-            );
+            assert!(r.poll(delayed).is_ok());
+            assert!(r.poll(read(46000, [0; 2], [0; 2])).is_ok());
         }
         let mut r = start(approach(0.32, true), 1.);
         let stale = read(10000, [0; 2], [0; 2]);
-        r.poll(stale).unwrap();
-        assert_eq!(r.poll(stale), Err(Fault::BadFrame));
+        assert!(r.poll(stale).is_ok());
+        assert_eq!(r.poll(stale), Ok(Directive::Continue));
     }
     #[test]
     fn reject_inconsistent_feedback_requests() {

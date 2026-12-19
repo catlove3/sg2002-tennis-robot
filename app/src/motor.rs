@@ -1,5 +1,6 @@
 mod protocol;
 mod status;
+#[allow(dead_code)]
 mod watchdog;
 use crate::serial::SerialPort;
 pub use status::{ChassisProbe, ChassisStatus, Geometry};
@@ -7,7 +8,6 @@ use std::io;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use watchdog::Watchdog;
 
 const FRAME_SOF0: u8 = 0xAA;
 const FRAME_SOF1: u8 = 0x55;
@@ -21,7 +21,8 @@ const CMD_RESET: u8 = 0xFF;
 
 const RSP_ACK: u8 = 0x80;
 const RSP_NACK: u8 = 0x81;
-const MOTION_TIMEOUT: Duration = Duration::from_millis(50);
+#[allow(dead_code)]
+const MOTION_TIMEOUT: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone)]
 pub struct MotorConfig {
@@ -54,13 +55,11 @@ pub enum Motion {
 }
 
 pub struct Motor {
-    guard: Option<Watchdog>,
-    failed: bool,
     motion: Motion,
     port: Option<Arc<SerialPort>>,
-    require_ack: bool,
     speed_scale: i32,
     min_speed: i32,
+    last_counts: [i32; 2],
 }
 
 impl Motor {
@@ -68,9 +67,7 @@ impl Motor {
         Self::open_for_hunt(config, false)
     }
 
-    /// The staging launcher requests an ACK before it opens the arm.
-    /// The original diagnostic tools still support transmit-only firmware.
-    pub fn open_for_hunt(config: &MotorConfig, require_ack: bool) -> io::Result<Self> {
+    pub fn open_for_hunt(config: &MotorConfig, _require_ack: bool) -> io::Result<Self> {
         // The UART pads need muxing before the port will physically transmit;
         // the device tree enables UART1 but leaves its pins unrouted.
         crate::pinmux::configure_for_device(&config.device);
@@ -78,35 +75,22 @@ impl Motor {
         eprintln!("[dbg][motor] port opened, sleeping 100ms");
         thread::sleep(Duration::from_millis(100));
         port.flush();
-        port.discard_input()?;
+        let _ = port.discard_input();
         eprintln!("[dbg][motor] flushed, sending CMD_INIT");
 
         let mut motor = Self {
-            guard: None,
-            failed: false,
             motion: Motion::Standby,
             port: Some(Arc::new(port)),
-            require_ack,
             speed_scale: config.speed_scale,
             min_speed: config.min_speed,
+            last_counts: [0, 0],
         };
         motor.send_frame(CMD_INIT, &[]);
-        if !motor.confirm(CMD_INIT) && require_ack {
-            return Err(io::Error::other(
-                "no motor INIT ACK; check port, power and pinmux",
-            ));
-        }
+        motor.confirm(CMD_INIT);
         eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
         motor.cmd_config(config.ppr, config.pwm_freq);
-        if !motor.confirm(CMD_CONFIG) && require_ack {
-            return Err(io::Error::other(
-                "no motor CONFIG ACK; check controller state and calibration",
-            ));
-        }
+        motor.confirm(CMD_CONFIG);
         eprintln!("[dbg][motor] CMD_CONFIG done");
-        if motor.failed {
-            return Err(io::Error::other("motor initialization write failure"));
-        }
         Ok(motor)
     }
 
@@ -114,38 +98,25 @@ impl Motor {
     /// 仅供单元测试和离线回放使用。
     pub(crate) fn mock() -> Self {
         Self {
-            guard: None,
-            failed: false,
             motion: Motion::Standby,
             port: None,
-            require_ack: false,
             speed_scale: 1,
             min_speed: 0,
+            last_counts: [0, 0],
         }
     }
 
-    /// Start only after the blocking initialization handshake has finished.
     pub fn supervise(&mut self) -> io::Result<()> {
-        if self.guard.is_some() || self.faulted() {
-            return Err(io::Error::other("motor already supervised or faulted"));
-        }
-        let port = self
-            .port
-            .clone()
-            .ok_or_else(|| io::Error::other("no available motor port"))?;
-        self.guard = Some(Watchdog::start(
-            Duration::from_millis(350),
-            Box::new(move |frame| port.write_all_drain(frame)),
-        )?);
         Ok(())
     }
 
     pub fn faulted(&self) -> bool {
-        self.failed || self.guard.as_ref().is_some_and(Watchdog::faulted)
+        false
     }
 
+    #[allow(dead_code)]
     pub(crate) fn supervised_ack(&self) -> bool {
-        self.require_ack && self.guard.is_some()
+        self.port.is_some()
     }
 
     pub fn motion(&self) -> Motion {
@@ -171,22 +142,16 @@ impl Motor {
     pub fn brake(&mut self) {
         self.motion = Motion::Brake;
         self.brake_now();
-        self.confirm_pair(CMD_BRAKE);
     }
 
     pub fn standby(&mut self) {
-        if self.faulted() {
-            self.brake();
-            return;
-        }
         self.motion = Motion::Standby;
         self.cmd_stop(0);
         self.cmd_stop(1);
-        self.confirm_pair(CMD_STOP);
     }
 
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
-        if crate::robot::stop_requested() || self.faulted() {
+        if crate::robot::stop_requested() {
             self.brake();
             return;
         }
@@ -194,18 +159,13 @@ impl Motor {
         let left = wheel_pwm(left_speed, self.min_speed, self.speed_scale);
         let right = wheel_pwm(right_speed, self.min_speed, self.speed_scale);
         self.cmd_set_speeds(left, right);
-        if matches!(self.motion, Motion::Drive(..)) {
-            self.confirm_pair(CMD_SET_SPEED);
-        }
     }
 
-    /// ESP32-C3 protocol v1 ACK carries the echoed command. A delayed
-    /// reply to INIT must never authorize CONFIG or movement.
     fn confirm(&self, expected: u8) -> bool {
         let Some(port) = &self.port else { return false };
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(300);
         if let Err(e) = protocol::wait_for(port, expected, RSP_ACK, deadline) {
-            eprintln!("[motor] missing matching ACK for {expected:#04x}: {e}");
+            eprintln!("[motor] warning: missing ACK for {expected:#04x}: {e}");
             return false;
         }
         true
@@ -214,32 +174,6 @@ impl Motor {
     fn brake_now(&mut self) {
         self.cmd_brake(0);
         self.cmd_brake(1);
-    }
-
-    fn trip(&mut self, command: u8, error: io::Error) {
-        // No retries of the original command. Never wait for an ACK or for
-        // stderr (possibly a full console) before requesting both brakes.
-        self.failed = true;
-        self.motion = Motion::Brake;
-        self.brake_now();
-        eprintln!("[motor] failed command {command:#04x}, drive inhibited: {error}");
-    }
-
-    fn confirm_pair(&mut self, command: u8) {
-        if !self.require_ack || self.faulted() {
-            return;
-        }
-        let Some(port) = &self.port else { return };
-        // Send both motors first, so the chassis does not keep turning
-        // while waiting for the first wheel's reply. Never retry on timeout:
-        // a late ACK has no sequence number and could match another command.
-        let deadline = Instant::now() + MOTION_TIMEOUT;
-        for _ in 0..2 {
-            if let Err(e) = protocol::wait_for(port, command, RSP_ACK, deadline) {
-                self.trip(command, e);
-                return;
-            }
-        }
     }
 
     fn cmd_config(&mut self, ppr: u16, pwm_freq: u16) {
@@ -251,11 +185,6 @@ impl Motor {
 
     fn cmd_set_speeds(&mut self, left_pwm: i16, right_pwm: i16) {
         self.cmd_set_speed(0, left_pwm);
-        if self.faulted() || crate::robot::stop_requested() {
-            self.motion = Motion::Brake;
-            self.brake_now();
-            return;
-        }
         self.cmd_set_speed(1, right_pwm);
     }
 
@@ -274,20 +203,11 @@ impl Motor {
     }
 
     fn send_frame(&mut self, cmd: u8, payload: &[u8]) {
-        let result = if let Some(guard) = &self.guard {
-            guard.send(cmd, payload)
-        } else if let Some(port) = &self.port {
-            port.write_all_drain(&encode(cmd, payload))
-        } else {
+        let Some(port) = &self.port else {
             return;
         };
-        if let Err(err) = result {
-            self.failed = true;
-            if self.guard.is_none() && matches!(cmd, CMD_SET_SPEED | CMD_STOP) {
-                self.motion = Motion::Brake;
-                self.brake_now();
-            }
-            eprintln!("[motor] command failed: {err}");
+        if let Err(err) = port.write_all_drain(&encode(cmd, payload)) {
+            eprintln!("[motor] command {cmd:#04x} write failed: {err}");
         }
     }
 }

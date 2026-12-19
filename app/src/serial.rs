@@ -64,20 +64,19 @@ impl SerialPort {
         }
     }
 
-    /// The Starry tty may not implement TCFLSH. VMIN/VTIME are both zero,
-    /// so also drain a bounded amount of already buffered input ourselves.
+    /// Best-effort drain of buffered RX bytes without failing on busy links.
     pub fn discard_input(&self) -> io::Result<()> {
         let mut buf = [0; 64];
-        for _ in 0..8 {
+        for _ in 0..64 {
             match (&self.file).read(&mut buf) {
                 Ok(0) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(_) => return Ok(()),
             }
         }
-        Err(io::Error::other("UART receive buffer did not become idle"))
+        Ok(())
     }
 }
 

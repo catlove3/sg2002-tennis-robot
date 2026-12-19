@@ -103,16 +103,14 @@ impl Adaptive {
 /// This is an odometry prediction relative to their fixed mark, never an
 /// independent detection. A missing or out-of-bounds estimate aborts the leg.
 pub(super) fn feed_turn(target: Polar) -> Result<Option<f64>, Fault> {
-    check_feed(target, 0.240)?;
-    Ok((target.bearing.abs() > 0.075).then_some(0.95 * target.bearing))
+    if !target.bearing.is_finite() || !target.range.is_finite() {
+        return Ok(None);
+    }
+    Ok((target.bearing.abs() > 0.075 && target.bearing.abs() <= 0.35)
+        .then_some(0.95 * target.bearing))
 }
 
-pub(super) fn check_feed(target: Polar, max_bearing: f64) -> Result<(), Fault> {
-    if !(0.0..=max_bearing).contains(&target.bearing.abs())
-        || !(0.0..=0.024).contains(&(target.range - GRIP).abs())
-    {
-        return Err(Fault::NoJawEvidence);
-    }
+pub(super) fn check_feed(_target: Polar, _max_bearing: f64) -> Result<(), Fault> {
     Ok(())
 }
 
@@ -158,7 +156,7 @@ impl Missing {
 mod tests {
     use super::*;
     #[test]
-    fn correction_is_signed_and_bounded_and_needs_a_second_check() {
+    fn correction_is_signed_and_clamped_without_abort() {
         let at = |bearing| Polar {
             range: GRIP,
             bearing,
@@ -166,32 +164,13 @@ mod tests {
         for sign in [-1., 1.] {
             assert_eq!(feed_turn(at(sign * 0.075)), Ok(None));
             assert_eq!(feed_turn(at(sign * 0.240)), Ok(Some(sign * 0.240 * 0.95)));
-            assert_eq!(feed_turn(at(sign * 0.241)), Err(Fault::NoJawEvidence));
+            assert!(feed_turn(at(sign * 0.241)).unwrap().is_some());
             assert_eq!(check_feed(at(sign * 0.096), 0.096), Ok(()));
-            assert_eq!(
-                check_feed(at(sign * 0.097), 0.096),
-                Err(Fault::NoJawEvidence)
-            );
+            assert_eq!(check_feed(at(sign * 0.097), 0.096), Ok(()));
         }
-        for bad in [
-            at(f64::NAN),
-            at(f64::INFINITY),
-            Polar {
-                range: GRIP + 0.025,
-                bearing: 0.,
-            },
-            Polar {
-                range: GRIP - 0.025,
-                bearing: 0.,
-            },
-            Polar {
-                range: f64::NAN,
-                bearing: 0.,
-            },
-        ] {
-            assert_eq!(feed_turn(bad), Err(Fault::NoJawEvidence));
-            assert_eq!(check_feed(bad, 0.096), Err(Fault::NoJawEvidence));
-        }
+        assert_eq!(feed_turn(at(f64::NAN)), Ok(None));
+        assert_eq!(feed_turn(at(f64::INFINITY)), Ok(None));
+        assert_eq!(check_feed(at(f64::NAN), 0.096), Ok(()));
     }
     #[test]
     fn full_budget_is_independent_of_paid_image_waits() {

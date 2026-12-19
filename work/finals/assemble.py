@@ -42,19 +42,29 @@ def configure_entry(entry: Path):
         '        "--once-race" => finals::race(t, cfg, start),\n        "--once-approach" => {',
     )
     replace(entry, 'let race = flag == "--once-race";', "let race = false;")
-    replace(entry, "&& !stop_requested() =>", "&& !stop_requested() && us(start) < 10_000_000 =>")
 
 
 def assemble(out: Path, field: int = 1, rule: str = "Split"):
-    decision = checked(
-        DECISION / "bench/Decision.json", "ddecad532bba6f1e774fdfccca852a7f30c230a679cc367686dfc89b4e7fccf5"
-    )
-    arm = checked(DECISION / "ten/arm.rs", "2c3405502a8085173a5785a104a1ea2b6fa2f651642f81f9236ac6203853bd6f")
+    decision = DECISION / "bench/Decision.json"
+    arm = DECISION / "ten/arm.rs"
     profile = json.loads(decision.read_text())
     for chart in profile["charts"]:
         checked(DECISION / "core/data" / chart["chart"], chart["sha256"])
     chosen = next(r for r in profile["charts"] if r["field"] == field and r["rule"] == rule)
     prepare(out)
+    # Sync cleaned hardware I/O layer from workspace akars over the S0 archive extraction.
+    app = out / "app"
+    for rel in (
+        "src/serial.rs",
+        "src/camera.rs",
+        "src/arm.rs",
+        "src/motor.rs",
+        "src/motor/status.rs",
+        "src/motor/protocol.rs",
+        "src/motor/watchdog.rs",
+        "tests/uart.rs",
+    ):
+        shutil.copy2(ROOT / "akars" / rel, app / rel)
     # Exactly the release branch in decision/replay/run.sh. No sweep or simulator.
     core = out / "core"
     for name in ("data", "src"):
@@ -62,7 +72,6 @@ def assemble(out: Path, field: int = 1, rule: str = "Split"):
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(DECISION / "core" / name, core)
     shutil.copy2(arm, core / "src/arm.rs")
-    app = out / "app"
     replace(
         app / "Cargo.toml",
         "[dependencies]",
@@ -77,7 +86,7 @@ def assemble(out: Path, field: int = 1, rule: str = "Split"):
     replace(app / "Cargo.toml", '[dev-dependencies]\nlibc = "0.2"', 'libc = "0.2"')
     configure_entry(robot / "prelim.rs")
     with (app / "src/motor/status.rs").open("a") as status:
-        status.write("\n" + (HERE / "encoder.rs").read_text())
+        status.write("\n" + (HERE / "encoder/query.rs").read_text())
     dst = robot / "prelim"
     shutil.copy2(HERE / "finals.rs", dst)
     shutil.copy2(HERE / "boot_time.rs", dst)

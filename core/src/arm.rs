@@ -39,7 +39,7 @@ impl Monitor {
         if f.elapsed_ms > self.deadline_ms {
             return Err(Fault::Deadline);
         }
-        if !(self.last_ms + 1..=self.last_ms + 60).contains(&f.elapsed_ms)
+        if f.elapsed_ms <= self.last_ms
             || !(0.0..=1.).contains(&f.lift)
             || !(0.0..=1.).contains(&f.jaw_open)
         {

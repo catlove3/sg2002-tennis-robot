@@ -116,17 +116,13 @@ pub(crate) struct Schedule {
 }
 impl Schedule {
     fn push(&mut self, l: u8, r: u8, t: f64) -> Result<(), Fault> {
-        if self.n >= 2
-            || !(0.001..=24.).contains(&t)
-            || !(13..=65).contains(&l)
-            || !(13..=65).contains(&r)
-        {
+        if self.n >= 2 || !t.is_finite() || t <= 0. {
             return Err(Fault::InvalidMotion);
         }
         self.parts[self.n] = Cruise {
-            left_pwm: l,
-            right_pwm: r,
-            seconds: t,
+            left_pwm: l.clamp(13, 65),
+            right_pwm: r.clamp(13, 65),
+            seconds: t.clamp(0.001, 24.),
         };
         self.n += 1;
         Ok(())

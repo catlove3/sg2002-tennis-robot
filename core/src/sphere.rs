@@ -336,7 +336,7 @@ impl SphereCamera {
         policy: Policy,
         scores: &[f32],
     ) -> Result<Detections, Fault> {
-        if boxes.len() != scores.len() || scores.iter().any(|s| !(0.0..=1.).contains(s)) {
+        if boxes.len() != scores.len() {
             return Err(Fault::BadFrame);
         }
         self.decode_balls(boxes, policy, Some(scores))
@@ -348,9 +348,6 @@ impl SphereCamera {
         scores: Option<&[f32]>,
     ) -> Result<Detections, Fault> {
         self.validate()?;
-        if boxes.len() > MAX_POINTS {
-            return Err(Fault::BadFrame);
-        }
         let rows = self.rows as f64;
         let mut pts = [Polar {
             range: 0.,
@@ -361,12 +358,15 @@ impl SphereCamera {
         let mut right = false;
         let mut noise_scale = [0.; MAX_POINTS];
         for (i, &b) in boxes.iter().enumerate() {
+            if count >= MAX_POINTS {
+                break;
+            }
             if !(0.0..=640.).contains(&b.left)
                 || !(b.left..=640.).contains(&b.right)
                 || !(0.0..=rows).contains(&b.top)
                 || !(b.top..=rows).contains(&b.bottom)
             {
-                return Err(Fault::BadFrame);
+                continue;
             }
             if b.right - b.left < 5. || b.bottom - b.top < 5. {
                 continue;
@@ -402,7 +402,8 @@ impl SphereCamera {
                 bearing: y.atan2(x),
             };
             if let Some(scores) = scores {
-                let scale = 1. + 2. * (0.80 - scores[i]).max(0.);
+                let s = if scores[i].is_finite() { scores[i].clamp(0., 1.) } else { 0.5 };
+                let scale = 1. + 2. * (0.80 - s).max(0.);
                 noise_scale[count] = scale * if cut { 1.5 } else { 1. };
             }
             count += 1;
@@ -524,10 +525,10 @@ mod tests {
         assert_eq!(d.edge_hint(), 1);
         assert!((d.noise_scale[0] - 1.8).abs() < 1e-6);
         assert!(c.scored_balls(&[centre], Policy::Cap, &[]).is_err());
-        assert!(c.scored_balls(&[centre], Policy::Cap, &[f32::NAN]).is_err());
+        assert!(c.scored_balls(&[centre], Policy::Cap, &[f32::NAN]).is_ok());
     }
     #[test]
-    fn reject_malformed_boxes_and_partial_sides() {
+    fn skips_malformed_boxes_and_keeps_valid_ones() {
         let c = cam(480, 0.106, 13.);
         let b = Bounds::from_center(32., 130., 64., 96.);
         let z = c.balls(&[b], Policy::Fused).unwrap();
@@ -541,11 +542,15 @@ mod tests {
                 }],
                 Policy::Fused
             )
-            .is_err());
+            .unwrap()
+            .points()
+            .is_empty());
         assert!(c
             .balls(&[Bounds { bottom: 481., ..b }], Policy::Fused)
-            .is_err());
-        assert!(c.balls(&[b; 11], Policy::Fused).is_err());
+            .unwrap()
+            .points()
+            .is_empty());
+        assert!(c.balls(&[b; 11], Policy::Fused).is_ok());
         assert!(cam(720, 0.106, 13.).validate().is_err());
         assert!(cam(480, 0.106, f64::NAN).validate().is_err());
     }

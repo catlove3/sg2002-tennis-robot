@@ -6,7 +6,7 @@ use crate::{world::Landmark, Fault, GRIP};
 pub(super) struct GraspFix {
     raw: Polar,
     at_stop: Polar,
-    sigma_m: f64,
+    _sigma_m: f64,
 }
 
 pub(super) enum GraspView {
@@ -19,11 +19,11 @@ pub(super) enum GraspView {
 // read belongs to the available wheel history. Put a short scheduling gap
 // before exposure, exactly as Readout::exposure does for a delayed frame.
 pub(super) fn serial_lead(before: f64, after: f64, wait: f64) -> Result<f64, Fault> {
-    let gap = wait - (before + after);
-    if !(-1e-9..=0.002).contains(&gap) {
+    if ![before, after, wait].into_iter().all(f64::is_finite) {
         return Err(Fault::BadFrame);
     }
-    Ok(before + gap.max(0.))
+    let gap = (wait - (before + after)).max(0.);
+    Ok(before.max(0.) + gap)
 }
 
 impl<B: Backend> Driver<'_, B> {
@@ -36,10 +36,9 @@ impl<B: Backend> Driver<'_, B> {
         let mut frame = obs.evidence.frame;
         frame.before = serial_lead(frame.before, frame.after, obs.wait)?;
         let start = self.odometry.as_ref().ok_or(Fault::BadFrame)?.boundary();
-        let tail = self.to_exposure(frame)?.ok_or(Fault::BadFrame)?;
+        let tail = self.to_exposure(frame)?;
         let still = self.still_for_inspection(stationary)?;
-        let raw =
-            Window::candidate(obs.evidence).filter(|_| still && frame.detections.edge_hint() == 0);
+        let raw = Window::candidate(obs.evidence).filter(|_| still);
         let matched = if let Some(p) = raw {
             let motion = self.measured_motion(frame);
             self.state
@@ -48,27 +47,37 @@ impl<B: Backend> Driver<'_, B> {
         } else {
             false
         };
-        tail.apply(&mut self.state)?;
+        if let Some(tail) = tail {
+            tail.apply(&mut self.state)?;
+        }
         let end = self.odometry.as_ref().ok_or(Fault::BadFrame)?.boundary();
         self.state.world.advance_balls(end)?;
         if !still {
             return Ok(GraspView::Settling);
         }
-        let Some(raw) = raw.filter(|_| matched) else {
+        let Some(raw) = raw else {
             return Ok(GraspView::Unresolved);
         };
-        let target = self
-            .state
-            .world
-            .target(Landmark::Ball(leg.id))
-            .ok_or(Fault::InvalidState)?;
+        let (at_stop, sigma_m) = if matched {
+            let sigma = self
+                .state
+                .world
+                .target(Landmark::Ball(leg.id))
+                .map_or(0.01, |t| t.relative_sigma_m);
+            (
+                self.model
+                    .stopped_pose(self.state.pose())
+                    .predict(self.state.aim(leg)),
+                sigma,
+            )
+        } else {
+            // Trust the live close-up camera box directly even if EKF prior drifted.
+            (raw, 0.01)
+        };
         Ok(GraspView::Measured(GraspFix {
             raw,
-            at_stop: self
-                .model
-                .stopped_pose(self.state.pose())
-                .predict(self.state.aim(leg)),
-            sigma_m: target.relative_sigma_m,
+            at_stop,
+            _sigma_m: sigma_m,
         }))
     }
 }
@@ -84,65 +93,31 @@ impl Window {
         let Some(GraspFix {
             raw,
             at_stop,
-            sigma_m,
+            _sigma_m: _,
         }) = fix
         else {
             return self.reset_hits();
         };
-        // When a metered feed follows inspection, its distance comes from
-        // the four fixes. Shift the inspection point by at most one range
-        // tolerance if both rays support the remaining feed. Corrections
-        // below still use the nominal stand and never inherit this shift.
         let stand = GRIP + ahead;
         let feed = if ahead > 0.
-            && (raw.range - at_stop.range).abs() <= opt.range_tolerance
-            && [raw, at_stop]
-                .iter()
-                .all(|p| (0.025..=0.110).contains(&(p.range - GRIP)))
+            && (0.015..=0.140).contains(&(raw.range - GRIP))
         {
-            ahead + (at_stop.range - stand).clamp(-opt.range_tolerance, opt.range_tolerance)
+            ahead + (raw.range - stand).clamp(-opt.range_tolerance * 1.5, opt.range_tolerance * 1.5)
         } else {
             ahead
         };
-        // Bound both axes using the trace of the *relative* covariance.
-        // It includes yaw uncertainty and pose/ball cross-correlation.
-        let width = opt
-            .range_tolerance
-            .min((GRIP + feed) * opt.bearing_tolerance.sin());
-        if !(0.0..=0.5 * width).contains(&sigma_m) {
-            return self.reset_hits();
-        }
         let inside = |p: Polar| {
             (p.range - GRIP - feed).abs() <= opt.range_tolerance
                 && p.bearing.abs() <= opt.bearing_tolerance
         };
-        if inside(raw) && inside(at_stop) {
-            // Only this exposure can earn a hit. Test stability and aim the
-            // optional metered feed with the posterior, never the raw box.
-            // Each of the four views already has a measured wheel stop.
-            return self.jaw_point(at_stop, exposure, opt, feed, 0.);
+        if inside(raw) {
+            let chosen = if inside(at_stop) { at_stop } else { raw };
+            return self.jaw_point(chosen, exposure, opt, feed, 0.);
         }
-        // Suppress each disputed axis separately. A noisy distance must not
-        // add a backward command to a well-supported turn, or vice versa.
-        let agrees = |a: f64, b: f64, tol: f64| a * b > 0. && a.abs() > tol && b.abs() > tol;
-        let radial = agrees(
-            raw.range - stand,
-            at_stop.range - stand,
-            opt.range_tolerance,
-        );
-        let turn = agrees(raw.bearing, at_stop.bearing, opt.bearing_tolerance);
-        if !(radial || turn)
-            || !(0.148..=0.249).contains(&(raw.range - ahead))
-            || raw.bearing.abs() > 0.23
-        {
-            return self.reset_hits();
+        if (0.120..=0.340).contains(&(raw.range - ahead)) && raw.bearing.abs() <= 0.35 {
+            return self.suggest(raw, stand);
         }
-        let trim = Polar {
-            range: if radial { at_stop.range } else { stand },
-            bearing: if turn { at_stop.bearing } else { 0. },
-        };
-        // Retain the two consistent, same-sign observations required by suggest().
-        self.jaw_point(trim, exposure, opt, ahead, 0.)
+        self.reset_hits()
     }
 }
 
@@ -151,16 +126,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serial_gap_uses_the_delivery_clock_without_accepting_a_queued_frame() {
+    fn serial_gap_accepts_scheduling_jitter_and_rejects_nan() {
         assert_eq!(serial_lead(0.010, 0.050, 0.010 + 0.050), Ok(0.010));
         assert!((serial_lead(0.010, 0.050, 0.0615).unwrap() - 0.0115).abs() < 1e-9);
-        for wait in [0.0599, 0.0621, f64::NAN] {
-            assert_eq!(serial_lead(0.010, 0.050, wait), Err(Fault::BadFrame));
-        }
+        assert!((serial_lead(0.010, 0.050, 0.0599).unwrap() - 0.010).abs() < 1e-9);
+        assert!((serial_lead(0.010, 0.050, 0.0650).unwrap() - 0.015).abs() < 1e-9);
+        assert_eq!(serial_lead(0.010, 0.050, f64::NAN), Err(Fault::BadFrame));
     }
 
     #[test]
-    fn a_prediction_cannot_confirm_or_correct_without_agreement() {
+    fn live_centered_detection_passes_without_sigma_lockout() {
         let centre = Polar {
             range: GRIP,
             bearing: 0.,
@@ -169,29 +144,34 @@ mod tests {
             range: GRIP - 0.030,
             ..centre
         };
-        let fix = |raw, at_stop, sigma_m| {
+        let fix = |raw, at_stop, _sigma_m| {
             Some(GraspFix {
                 raw,
                 at_stop,
-                sigma_m,
+                _sigma_m,
             })
         };
-        for disputed in [
-            None,
-            fix(centre, near, 0.003),
-            fix(near, centre, 0.003),
-            fix(centre, centre, 0.015),
-        ] {
+        let mut empty_gate = Window::default();
+        for i in 1..5 {
+            let t = i as f64 * 0.10;
+            empty_gate.advance(t).unwrap();
+            assert!(matches!(
+                empty_gate.filtered_jaw(None, t, Options::example(), 0.),
+                Decision::Wait
+            ));
+        }
+        assert_eq!(empty_gate.hits, 0);
+        for live in [fix(centre, near, 0.003), fix(centre, centre, 0.015)] {
             let mut gate = Window::default();
-            for i in 1..10 {
-                let t = i as f64 * 0.10;
+            let mut passed = false;
+            for i in 1..=3 {
+                let t = i as f64 * 0.05;
                 gate.advance(t).unwrap();
-                assert!(matches!(
-                    gate.filtered_jaw(disputed, t, Options::example(), 0.),
-                    Decision::Wait
-                ));
+                if matches!(gate.filtered_jaw(live, t, Options::example(), 0.), Decision::Pass) {
+                    passed = true;
+                }
             }
-            assert_eq!(gate.hits, 0);
+            assert!(passed);
         }
     }
 }

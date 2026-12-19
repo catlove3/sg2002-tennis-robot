@@ -185,7 +185,7 @@ impl Lens {
                 .iter()
                 .all(|x| x.is_finite())
         {
-            return Err(Fault::BadFrame);
+            return Ok(None);
         }
         let d = self.sensor.balls(&[b], Policy::Adaptive)?;
         let Some(&optical) = d.points().first() else {
