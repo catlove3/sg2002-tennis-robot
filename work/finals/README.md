@@ -1,12 +1,12 @@
 # 12 月 19 日 · AKA-00 十球实车程序
 
-原卡已装入[十球审查版](review/prelim)，摘要前缀为 `5cfe2f52a258`。100 MiB 系统分区回读校验通过，保留 **M 待机**和原有的 22 轮计数。[本次安装记录](review/install.json) · [上版计时数据](../../fastboot/README.md)
+原卡已装[左上单桶版](onebin/README.md)，摘要前缀为 `9f9dc5ad006c`。五球在下，车在上，十球全部送入左上桶。轮轴中心距上边 18 厘米，左右各 120 厘米。桶心距上边和左边各 15 厘米。保留 **M 待机**和 22 轮计数。[本次安装记录](onebin/install.json)
 
 桌面「小车控制」的 **S** 读模式，**V** 读版本，**P** 读计时，**R** 当场执行一次十球任务。**B** 保存上电自动跑，从下次开机起先尝试任务，结束后才启动无线控制。旧版桌面 U 指向初赛包。约 4.7 秒待机、11.1 秒开始接受电脑连接是[旧计时版](release/timing/prelim)的实测数据，审查版尚未实车复测。
 
 **空手默认张爪。** 十球任务自检通过后，先张爪归位再发车，每次放球确认后张着爪去找下一个球。下臂时再发一次张开指令，与下降一同等待。M 待机不主动动臂。[实车动作与模拟器的区别](sim/README.md#空手时夹爪的状态)
 
-## 本次装车的改动
+## 上一版双桶程序
 
 **[十球审查版](review/prelim)已写卡，未在实车上启动。** 源码提交 `2356a07`，程序摘要前缀 `5cfe2f52a258`。场地仍选图 1、双桶各五球、路线 15109。保持原车输出上限、相机模型、夹爪标定和关节回读。路线上第三次送球的实际绕行目标向弯外移动 140 mm，规划表文件保持原样。
 
@@ -21,7 +21,7 @@ sha256sum -c --quiet work/finals/review/SHA256SUMS
 /usr/bin/python3 -B work/finals/check_review.py
 ```
 
-## 上一版十球程序
+## 早期十球程序
 
 [配对仿真](sim/retest.md)采用路线 15109、640 × 360 默认镜头。最后一批 256 局里，计时版、首版滤波、修订版分别有 16、5、173 局在两分钟内投完。修订版在 90 秒时平均入桶 5.98 个。64 局复合干扰中有 7 局最终完成，均超过两分钟。转弯制动的实车效果仍待验证。
 
@@ -61,9 +61,9 @@ git archive 966696a work/finals work/B07/kalman/decision/core/src work/prelim/as
 (cd "$snapshot" && sha256sum -c --quiet work/finals/candidate/SHA256SUMS && /usr/bin/python3 -B work/finals/check_candidate.py)
 ```
 
-## 已选的场地与规则
+## 双桶审查版的场地与规则
 
-比赛实际阵型和计分规则待确定。当前固定采用[仿真图 1](../B07/kalman/decision/core/data/field1.map)及[路线 15109](../B07/kalman/decision/core/data/15109.csv)。每侧各投五球。场地宽和深都按 2.4 m，面向场内的机器人位于下图底部。图中数字是采集顺序。坐标从左上角向右、向下量，单位为毫米，取最近整数。机器人起点按轮轴中心计算。
+比赛实际阵型和计分规则待确定。双桶审查版采用[仿真图 1](../B07/kalman/decision/core/data/field1.map)及[路线 15109](../B07/kalman/decision/core/data/15109.csv)。每侧各投五球。场地宽和深都按 2.4 m，面向场内的机器人位于下图底部。图中数字是采集顺序。坐标从左上角向右、向下量，单位为毫米，取最近整数。机器人起点按轮轴中心计算。
 
 ```text
        x →       0                                  2400
@@ -107,9 +107,9 @@ git archive 966696a work/finals work/B07/kalman/decision/core/src work/prelim/as
 
 ## 复核和回退
 
-12 月 19 日 02:51 仅替换 `/usr/bin/prelim`。系统分区写入 292 个 4 KiB 块，完整回读与临时盘一致，启动分区保持不变。原卡备份和回退工具保存在 Windows 本机的 `%LOCALAPPDATA%\aka00-device\fastboot-20261218` 目录。程序备份 `prelim-before-ten-review` 与[上一版](candidate/prelim)逐字节一致，系统分区备份为 `before-ten-sync-20261219-025005.ext4`。
+当前单桶版于 12 月 19 日 14:50 仅替换 `/usr/bin/prelim`。系统分区写入 289 个 4 KiB 块，完整回读与临时盘一致，启动分区保持不变。原卡备份和回退工具保存在 Windows 本机的 `%LOCALAPPDATA%\aka00-device\fastboot-20261218` 目录。程序备份 `prelim-before-ten-onebin` 与[上一版](review/prelim)逐字节一致，系统分区备份为 `before-ten-sync-20261219-144708.ext4`。
 
-仅当系统分区仍与[本次回执](review/install.json)的回读摘要一致时，才可在关机取卡并插入原读卡器后，从上述目录的管理员 PowerShell 运行 `.\InstallTenReview.ps1 -Action Restore`。确认新生成的 `ten-review-*.log` 末行为 `COMPLETE` 后，用 `.\CameraKernel.ps1 -Action Eject` 弹出。开过机后如分区有变化，先备份最新分区，在副本里只还原程序，核验后再写回，保留日志、配对和标定。旧的 `InstallTenSync.ps1` 对应[上一次安装](candidate/install.json)。
+仅当系统分区仍与[本次回执](onebin/install.json)的回读摘要一致时，才可在关机取卡并插入原读卡器后，从上述目录的管理员 PowerShell 运行 `.\InstallTenOneBin.ps1 -Action Restore`。确认新生成的 `ten-onebin-*.log` 末行为 `COMPLETE` 后，用 `.\CameraKernel.ps1 -Action Eject` 弹出。开过机后如分区有变化，先备份最新分区，在副本里只还原程序，核验后再写回，保留日志、配对和标定。旧的 `InstallTenReview.ps1` 对应[双桶版安装](review/install.json)。
 
 [构建](build.sh)沿用本机已缓存的工具链，以隔离目录运行。下列命令不访问真实设备。新建任务使用新名字。参数可选图 1、2 以及 Split、Either、Left、Right，变更需要重新构建和验证。
 
