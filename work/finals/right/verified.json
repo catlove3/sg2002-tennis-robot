@@ -1,0 +1,27 @@
+{
+  "base_commit": "c427ff93e8032f61503c2f5233ed26477b33251c",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "7940fbc2cd163b061674761d260db9822323a91099befe9ed89fe65362a8ce01",
+  "host_tests": {
+    "core": 136,
+    "app": 177,
+    "uart": 3
+  },
+  "ten_ball_simulation": {
+    "start_side": "right",
+    "scenarios": 40,
+    "completed": 39,
+    "deposited": 399,
+    "median_seconds_completed": 187.4,
+    "settings": "test_tune_and_cfg"
+  },
+  "qemu_c906": {
+    "trial": "boot-00000035",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=start-right",
+    "mode": "auto",
+    "config_check": 0,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}

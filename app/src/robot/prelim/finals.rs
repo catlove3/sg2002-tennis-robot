@@ -160,7 +160,7 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
 }
 
 pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
-    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=auto-corner");
+    println!("TEN_START field={FIELD} mode=visual-kalman balls={TARGET_BALLS} bin=start-right");
     preflight(t, cfg)?;
     let mut vision = Vision::open(t, start)?;
     let mut car = Car::open(t, cfg, start, true)?;

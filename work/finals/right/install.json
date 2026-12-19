@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-19",
+  "changed_file": "/usr/bin/prelim",
+  "app_revision": 1797682430486382980,
+  "app_sha256": "7940fbc2cd163b061674761d260db9822323a91099befe9ed89fe65362a8ce01",
+  "previous_app_sha256": "1cf33de899e49bffccba8564faafe1708b5189e75545a24b37c6722ebb5af873",
+  "app_bytes": 971984,
+  "mode": "auto",
+  "trial_count": 34,
+  "profile_unchanged_during_install": true,
+  "previous_log_bytes": 0,
+  "system_partition_readback_bytes": 104857600,
+  "system_partition_readback_verified": true,
+  "changed_4k_blocks": 244,
+  "unused_inode_cleared": 381,
+  "boot_and_tail_unchanged": true,
+  "ejected": true
+}
