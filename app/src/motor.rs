@@ -151,13 +151,17 @@ impl Motor {
     }
 
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
+        self.drive_scaled(left_speed, right_speed, self.speed_scale);
+    }
+
+    pub(crate) fn drive_scaled(&mut self, left_speed: i32, right_speed: i32, scale: i32) {
         if crate::robot::stop_requested() {
             self.brake();
             return;
         }
         self.motion = Motion::Drive(left_speed, right_speed);
-        let left = wheel_pwm(left_speed, self.min_speed, self.speed_scale);
-        let right = wheel_pwm(right_speed, self.min_speed, self.speed_scale);
+        let left = wheel_pwm(left_speed, self.min_speed, scale);
+        let right = wheel_pwm(right_speed, self.min_speed, scale);
         self.cmd_set_speeds(left, right);
     }
 

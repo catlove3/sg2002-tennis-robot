@@ -33,6 +33,11 @@ const CAM_FORWARD_M: f64 = 0.055;
 const GRAB_REACH_M: f64 = 0.210;
 const BALL_CLEARANCE_M: f64 = 0.29;
 const DROP_REACH_M: f64 = 0.300;
+const BIN_RANGE_AT_FULL_AREA_M: f64 = 0.28;
+const COAST_S: f64 = 0.085;
+// ESP32 setMotorSpeed takes an integer percentage of a 150 rpm setpoint.
+const FULL_RPM: i32 = 150;
+const OUTBOUND_RPM: i32 = 125;
 const ARENA_SIZE_M: f64 = 2.40;
 const MAX_TRACKS: usize = 24;
 
@@ -361,7 +366,7 @@ pub(super) fn project_bin(
     } else {
         None
     };
-    let range_area = 0.28 / f64::from(r.area_ratio.clamp(0.015, 1.0)).sqrt();
+    let range_area = BIN_RANGE_AT_FULL_AREA_M / f64::from(r.area_ratio.clamp(0.015, 1.0)).sqrt();
     let range = match range_width {
         Some(rw) if (0.22..=3.2).contains(&rw) => 0.65 * rw + 0.35 * range_area,
         _ => range_area,
@@ -975,6 +980,7 @@ impl HuntController {
     /// Called right after the arm completes a pick cycle.
     pub(super) fn after_pick(&mut self, pose: Pose, now_us: u64, held: bool) {
         self.via = None;
+        self.turn_dir = -1;
         self.phase = if held {
             let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
             self.balls.clear_near(grab_pt, 0.22);
@@ -1054,6 +1060,19 @@ impl HuntController {
         }
         self.phase = Phase::PostDropBackoff;
         shift
+    }
+
+    /// Ramp up with the slower wheel so pivots and final alignment retain
+    /// their calibrated output. A passing waypoint still uses the base scale.
+    pub(super) fn drive_scale(&self, left: i32, right: i32) -> i32 {
+        let base = self.cfg.motor.speed_scale;
+        let top = match self.phase {
+            Phase::SeekBall | Phase::ChaseBall => (OUTBOUND_RPM * 100 + FULL_RPM / 2) / FULL_RPM,
+            Phase::ReturnToBin if self.via.is_none() => 100,
+            _ => return base,
+        };
+        let cruise = (left.min(right) - 50).max(0);
+        base + (top - base) * cruise / 50
     }
 
     fn steer(&self, speed: i32, right: i32) -> HuntAction {
@@ -1479,7 +1498,7 @@ impl HuntController {
         // at 0.12 m/s after issuing Pick. Schedule the brake for the
         // calibrated contact distance, using this frame and wheel speed.
         let depth_at_grab = fx * BALL_DIAMETER_M / f64::from(frame_area * close).sqrt();
-        let coast_m = v.speed.max(0.0) * 0.085;
+        let coast_m = v.speed.max(0.0) * COAST_S;
         let brake_area = close / (1.0 + coast_m / depth_at_grab).powi(2) as f32;
         if centered && area >= brake_area {
             return HuntAction::Pick;
@@ -1556,6 +1575,28 @@ impl HuntController {
             .bin
             .confirmed_pos()
             .unwrap_or_else(|| self.bounds.clamp_safe(BinFilter::start_right(), 0.18));
+        let rel = v.pose.predict(goal);
+        let near_m = BIN_RANGE_AT_FULL_AREA_M / f64::from(cfg.area_brake).sqrt();
+        let range = self.bin.visible.map_or(rel.range, |r| {
+            BIN_RANGE_AT_FULL_AREA_M / f64::from(r.area_ratio).sqrt()
+        });
+        let ahead_m = range - v.speed.max(0.0) * (ahead + COAST_S);
+        // The axle approaches the viewing distance, never the bucket center.
+        // Search one camera half-angle either side of the fixed bearing.
+        if self.bin.visible.is_none() && ahead_m <= near_m {
+            self.via = None;
+            let half_view = (320.0 / self.fx_est).atan();
+            if rel.bearing.abs() > half_view {
+                self.turn_dir = if rel.bearing > 0.0 { -1 } else { 1 };
+            } else if rel.range < DROP_REACH_M {
+                return self.steer(-self.t.creep, 0);
+            }
+            return self.steer(0, self.turn_dir * self.t.search);
+        }
+        // Blend out of cruise over the last camera-range band before docking.
+        let fraction = ((ahead_m - near_m) / near_m).clamp(0.0, 1.0);
+        let speed =
+            self.t.creep + (f64::from(self.t.carry - self.t.creep) * fraction).round() as i32;
         // Commit to one passing side until the axle reaches the waypoint.
         if self
             .bin
@@ -1604,16 +1645,10 @@ impl HuntController {
             } else {
                 ((next / 5.0) as i32).clamp(-max_b, max_b)
             };
-            return self.steer(if near { self.t.creep } else { self.t.carry }, bias);
+            return self.steer(speed, bias);
         }
 
         // Follow the actual bearing of the fixed landmark until red returns.
-        let remaining = (goal - v.pose.p).norm() - DROP_REACH_M;
-        let speed = if remaining > DROP_REACH_M {
-            self.t.carry
-        } else {
-            self.t.creep
-        };
         self.drive_to_point(v, goal, speed)
     }
 
@@ -2284,6 +2319,116 @@ deposit_milli = 850
         assert_eq!(speeds[0], 94);
         assert_eq!(speeds[3], 32);
         assert!(speeds.windows(2).all(|p| p[0] > p[1]));
+    }
+
+    #[test]
+    fn trial_39_blind_return_sweeps_at_arm_range_and_backs_out_of_contact() {
+        let (mut t, cfg) = test_tune_and_cfg(0, 240);
+        t.carry = 100;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        ctrl.deposited = 7;
+        ctrl.bin.pos = Point::new(0.108, -0.642);
+        ctrl.bin.confirmed = true;
+        ctrl.after_pick(Pose::default(), 151_137_929, true);
+        let frame = |x, y, yaw: f64, speed| {
+            let mut v = bin_frame(
+                Pose {
+                    p: Point::new(x, y),
+                    yaw: yaw.to_radians(),
+                },
+                &[],
+            );
+            v.speed = speed;
+            v
+        };
+        let mut entrance = frame(0.342, -0.963, 125.3, 0.06);
+        assert!(matches!(ctrl.step(&mut entrance), HuntAction::Drive(l,r) if l<0 && r == -l));
+        for (yaw, sign) in [(165.0, 1), (85.0, -1)] {
+            let mut v = frame(0.342, -0.963, yaw, 0.06);
+            assert!(
+                matches!(ctrl.step(&mut v), HuntAction::Drive(l,r) if l.signum()==sign && r == -l)
+            );
+        }
+        for mut v in [
+            frame(0.283, -0.881, 126.4, 0.06),
+            frame(0.160, -0.719, 132.6, 0.01),
+            frame(0.158, -0.716, 130.8, 0.0),
+        ] {
+            assert!(matches!(ctrl.step(&mut v), HuntAction::Drive(l,r) if l<0 && l==r));
+        }
+        let red = BucketResult {
+            x: 100,
+            y: 0,
+            w: 440,
+            h: 360,
+            cx: 320,
+            cy: 180,
+            area_ratio: 0.94,
+        };
+        assert!(matches!(
+            ctrl.step(&mut bin_frame(entrance.pose, &[red])),
+            HuntAction::Release
+        ));
+    }
+
+    #[test]
+    fn trial_39_esp32_requests_cruise_only_in_open_straights() {
+        let (mut t, mut cfg) = test_tune_and_cfg(0, 240);
+        cfg.motor.speed_scale = 50;
+        cfg.motor.min_speed = 22;
+        t.far = 100;
+        t.carry = 100;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let sent = |ctrl: &HuntController, l, r| {
+            let scale = ctrl.drive_scale(l, r);
+            [l, r].map(|x| crate::motor::wheel_pwm(x, 22, scale))
+        };
+        ctrl.phase = Phase::ChaseBall;
+        assert_eq!(sent(&ctrl, t.far, t.far), [83, 83]);
+        assert_eq!(sent(&ctrl, 32, 32), [23, 23]);
+        ctrl.after_pick(Pose::default(), 151_137_929, true);
+        ctrl.bin.pos = Point::new(1.4, 0.0);
+        ctrl.bin.confirmed = true;
+        for (x, pct) in [(0.0, 100), (0.8, 49), (0.98, 24)] {
+            let mut v = bin_frame(
+                Pose {
+                    p: Point::new(x, 0.0),
+                    yaw: 0.0,
+                },
+                &[],
+            );
+            let HuntAction::Drive(l, r) = ctrl.step(&mut v) else {
+                panic!()
+            };
+            assert_eq!(sent(&ctrl, l, r), [pct, pct]);
+        }
+        assert_eq!(sent(&ctrl, -60, 60), [-34, 34]);
+        assert_eq!(sent(&ctrl, -32, -32), [-23, -23]);
+        for (area_ratio, pct) in [(0.04, 100), (0.5, 23)] {
+            let red = BucketResult {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 360,
+                cx: 320,
+                cy: 180,
+                area_ratio,
+            };
+            let pose = Pose {
+                p: Point::new(
+                    1.4 - BIN_RANGE_AT_FULL_AREA_M / f64::from(area_ratio).sqrt(),
+                    0.0,
+                ),
+                yaw: 0.0,
+            };
+            let HuntAction::Drive(l, r) = ctrl.step(&mut bin_frame(pose, &[red])) else {
+                panic!()
+            };
+            assert!(ctrl.bin.visible.is_some());
+            assert_eq!(sent(&ctrl, l, r), [pct, pct]);
+        }
+        ctrl.via = Some(Point::new(0.45, 0.2));
+        assert_eq!(sent(&ctrl, 94, 94), [47, 47]);
     }
 
     #[test]

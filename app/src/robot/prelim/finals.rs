@@ -310,7 +310,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             car.check()?;
 
             match action {
-                HuntAction::Drive(l, r) => car.m.drive(l, r),
+                HuntAction::Drive(l, r) => car.m.drive_scaled(l, r, ctrl.drive_scale(l, r)),
                 HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
