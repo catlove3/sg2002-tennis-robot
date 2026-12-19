@@ -1180,9 +1180,9 @@ impl HuntController {
     fn drive_to_point(&mut self, v: &SensorFrame<'_>, target: Point, max_speed: i32) -> HuntAction {
         self.last_fine_pivot = false;
         self.align_stall_frames = 0;
-        // Aim at a reachable axle position rather than switching the destination
-        // to court center in the middle of a turn.
-        let rel = v.pose.predict(self.bounds.clamp_safe(target, 0.18));
+        // The bucket is a stationary landmark. Only axle waypoints are
+        // constrained by the moving estimate of the court boundaries.
+        let rel = v.pose.predict(target);
         let err = angle(rel.bearing - v.omega * 0.075);
         if err.abs() > 0.42 {
             let turn_right = if err >= 0.0 { -1 } else { 1 };
@@ -1381,7 +1381,7 @@ impl HuntController {
                     self.bin.confirmed_pos(),
                     self.bounds,
                 );
-                return self.drive_to_point(v, wp, self.t.mid);
+                return self.drive_to_point(v, self.bounds.clamp_safe(wp, 0.18), self.t.mid);
             }
         }
 
@@ -1475,8 +1475,13 @@ impl HuntController {
         let close = self.cfg.grab.grab_area;
         let c = self.cfg.chassis;
 
-        // execute_pick already stops the wheels before lowering the arm.
-        if centered && area >= close {
+        // Depth is proportional to 1/sqrt(area). Trial 38 advanced 11 mm
+        // at 0.12 m/s after issuing Pick. Schedule the brake for the
+        // calibrated contact distance, using this frame and wheel speed.
+        let depth_at_grab = fx * BALL_DIAMETER_M / f64::from(frame_area * close).sqrt();
+        let coast_m = v.speed.max(0.0) * 0.085;
+        let brake_area = close / (1.0 + coast_m / depth_at_grab).powi(2) as f32;
+        if centered && area >= brake_area {
             return HuntAction::Pick;
         }
 
@@ -1495,7 +1500,10 @@ impl HuntController {
         let speed = if size < c.chase_far_area {
             self.t.far
         } else if size < c.chase_mid_area {
-            self.t.mid
+            // Blend into the final crawl over the last half of the mid band.
+            let span = (c.chase_mid_area - c.chase_far_area) * 0.5;
+            let fraction = ((c.chase_mid_area - size) / span).min(1.0);
+            self.t.near + ((self.t.mid - self.t.near) as f32 * fraction).round() as i32
         } else {
             self.t.near
         };
@@ -1547,7 +1555,7 @@ impl HuntController {
         let goal = self
             .bin
             .confirmed_pos()
-            .unwrap_or_else(BinFilter::start_right);
+            .unwrap_or_else(|| self.bounds.clamp_safe(BinFilter::start_right(), 0.18));
         // Commit to one passing side until the axle reaches the waypoint.
         if self
             .bin
@@ -1599,9 +1607,7 @@ impl HuntController {
             return self.steer(if near { self.t.creep } else { self.t.carry }, bias);
         }
 
-        // Red bucket not currently in camera FOV.
-        self.last_fine_pivot = false;
-        // Keep closing on the measured landmark when its mask is absent.
+        // Follow the actual bearing of the fixed landmark until red returns.
         let remaining = (goal - v.pose.p).norm() - DROP_REACH_M;
         let speed = if remaining > DROP_REACH_M {
             self.t.carry
@@ -1672,7 +1678,7 @@ impl HuntController {
             self.bin.confirmed_pos(),
             self.bounds,
         );
-        self.drive_to_point(v, wp, self.t.mid)
+        self.drive_to_point(v, self.bounds.clamp_safe(wp, 0.18), self.t.mid)
     }
 }
 
@@ -2236,6 +2242,84 @@ deposit_milli = 850
     }
 
     #[test]
+    fn trial_38_brakes_for_the_measured_roll_out_before_lowering() {
+        let (mut t, _) = test_tune_and_cfg(0, 240);
+        t.grab_milli = 340;
+        t.center_px = 16;
+        t.near = 32;
+        let cfg = t.apply(Config::default());
+        let action = |cx: f32, area: f32, speed: f64| {
+            let mut ctrl = HuntController::new(t, cfg, 10);
+            let boxes = [ball(cx, (area * 640.0 * 360.0).sqrt())];
+            let mut frame = bin_frame(Pose::default(), &[]);
+            frame.speed = speed;
+            frame.balls = &boxes;
+            ctrl.step(&mut frame)
+        };
+        assert_eq!(action(315.0, 0.296, 0.14), HuntAction::Pick);
+        assert_eq!(action(315.0, 0.296, 0.0), HuntAction::Drive(32, 32));
+        assert_ne!(action(250.0, 0.296, 0.14), HuntAction::Pick);
+        assert_ne!(action(315.0, 0.25, 0.14), HuntAction::Pick);
+    }
+
+    #[test]
+    fn trial_38_near_approach_slows_down_before_the_grab() {
+        let (mut t, _) = test_tune_and_cfg(0, 240);
+        t.mid = 94;
+        t.near = 32;
+        let mut cfg = t.apply(Config::default());
+        cfg.chassis.chase_far_area = 0.03;
+        cfg.chassis.chase_mid_area = 0.12;
+        let speeds = [0.05, 0.09, 0.11, 0.125].map(|area: f32| {
+            let mut ctrl = HuntController::new(t, cfg, 10);
+            let boxes = [ball(320.0, (area * 640.0 * 360.0).sqrt())];
+            let mut frame = bin_frame(Pose::default(), &[]);
+            frame.balls = &boxes;
+            let HuntAction::Drive(l, r) = ctrl.step(&mut frame) else {
+                unreachable!()
+            };
+            assert_eq!(l, r);
+            l
+        });
+        assert_eq!(speeds[0], 94);
+        assert_eq!(speeds[3], 32);
+        assert!(speeds.windows(2).all(|p| p[0] > p[1]));
+    }
+
+    #[test]
+    fn trial_38_return_crosses_the_shifted_boundary_toward_the_fixed_bin() {
+        let (mut t, cfg) = test_tune_and_cfg(0, 240);
+        t.carry = 100;
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        let pickup = Pose {
+            p: Point::new(0.486, 1.872),
+            yaw: 93.7_f64.to_radians(),
+        };
+        let bucket = Point::new(0.199, -0.866);
+        ctrl.deposited = 9;
+        ctrl.bin.pos = bucket;
+        ctrl.bin.confirmed = true;
+        ctrl.after_pick(pickup, 214_347_461, true);
+        ctrl.bounds.observe_interior(pickup.p, 0.15);
+        let old_target = ctrl.bounds.clamp_safe(bucket, 0.18);
+        assert!((old_target.y + 0.198).abs() < 0.001);
+
+        // No red segmentation during the long approach. Cross the old
+        // target heading toward the bucket, even just past its clipped y.
+        for y in [-0.18, -0.198, -0.211, -0.24, -0.30, -0.40] {
+            let pose = Pose {
+                p: Point::new(0.199, y),
+                yaw: -std::f64::consts::FRAC_PI_2,
+            };
+            let mut frame = bin_frame(pose, &[]);
+            frame.now_us = 225_760_000;
+            frame.stamp_us = frame.now_us - 40_000;
+            assert!(matches!(ctrl.step(&mut frame), HuntAction::Drive(l,r) if l>0 && l==r));
+            assert_eq!(ctrl.bin.confirmed_pos(), Some(bucket));
+        }
+    }
+
+    #[test]
     fn trial_35_aligned_return_without_a_mask_moves_forward() {
         let (t, cfg) = test_tune_and_cfg(0, 240);
         let mut ctrl = HuntController::new(t, cfg, 10);
@@ -2331,7 +2415,7 @@ deposit_milli = 850
         let (mut t, _) = test_tune_and_cfg(0, 240);
         t.far = 100;
         t.mid = 94;
-        t.near = 36;
+        t.near = 32;
         t.center_px = 16;
         t.grab_milli = 340;
         let cfg = t.apply(Config::default());

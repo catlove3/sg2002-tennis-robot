@@ -1,0 +1,73 @@
+{
+  "base_commit": "1b220d0fdd4752b0bcf06de9fe1ec47a0b9f0ee8",
+  "build": "local offline",
+  "target": "riscv64gc-unknown-linux-musl",
+  "app_sha256": "00d75797e23faa18f716b3c4ecd5a4ed18190b12749a5441e360cec06cbda1d1",
+  "host_tests": {
+    "core": 136,
+    "app": 191,
+    "uart": 3,
+    "fastboot": 28
+  },
+  "previous_trial": {
+    "id": 38,
+    "app_sha256": "0ed12e8bf417f104113822f759b8f88ff7a5f77cb568f1aa861dcae680472c27",
+    "log_bytes": 458634,
+    "log_sha256": "3ecbb29cac0439acbee5da60223e98df7c85c166723fcfe99de846a8aa8515ec",
+    "zero_bytes": 704,
+    "elapsed_s": 292.630937,
+    "first_drive_s": 1.980338,
+    "last_grip_s": 214.347461,
+    "last_open_s": 292.177394,
+    "last_return_s": 77.829933,
+    "frames": 4592,
+    "held": 10,
+    "missed": 2,
+    "missed_pulses": [
+      829,
+      830
+    ],
+    "opens": 10,
+    "verified_deposits": null,
+    "measured_spin": {
+      "from_s": 225.756175,
+      "to_s": 252.180578,
+      "frames": 478,
+      "spin_commands": 443,
+      "encoder_turns": 6.874
+    }
+  },
+  "crowded_first_pick": {
+    "scenarios": 80,
+    "first_pick": 80,
+    "aligned": 80,
+    "too_close": 0,
+    "middle": 0,
+    "pivot_reversals": 0,
+    "worst_ms": 1900,
+    "simulated_contacts": false
+  },
+  "ten_ball_simulation": {
+    "right_bucket": true,
+    "scenarios": 40,
+    "default_completed": 40,
+    "default_deposited": 400,
+    "default_median_s": 175.1,
+    "card_profile_completed": 40,
+    "card_profile_deposited": 400,
+    "card_profile_median_s": 123.4,
+    "card_tuning_sha256": "922b93d64372e4e2eaa25225d14aca65d67cc024ba8dae4e9d336087734c658a",
+    "previous_card_profile_median_s": 122.9,
+    "previous_completed": 40,
+    "simulated_grab_ms": 2100,
+    "simulated_release_ms": 700
+  },
+  "qemu_c906": {
+    "trial": "boot-00000039",
+    "start": "TEN_START field=1 mode=visual-kalman balls=10 bin=start-right",
+    "mode": "auto",
+    "config_check": 0,
+    "stop": "missing /dev/cvi-tpu0"
+  },
+  "physical_trial_verified": false
+}

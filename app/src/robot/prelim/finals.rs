@@ -66,7 +66,7 @@ fn home_arm(car: &mut Car, cfg: Config, t: Tune, wait_ms: u64) -> io::Result<()>
     arm.set_angle(0, a.servo0_ready, t.lift_ms);
     arm.set_angle(1, a.servo1_ready, t.lift_ms);
     arm.set_angle(2, a.id2_angle_open, t.open_ms);
-    wait_arm(car, wait_ms)?;
+    car.wait(wait_ms)?;
     let target = [a.servo0_ready, a.servo1_ready, a.id2_angle_open];
     if let Some(actual) = read_joints(car, cfg) {
         println!("TEN_HOME target={target:?} actual={actual:?}");
@@ -118,17 +118,19 @@ fn execute_pick(
         arm.set_angle(0, a.servo0_grab, t.down_ms);
         arm.set_angle(1, a.servo1_grab, t.down_ms);
     }
-    wait_arm(car, (t.down_ms + t.pad_ms) as u64)?;
+    car.wait((t.down_ms + t.pad_ms) as u64)?;
     println!("CLOSE {}", us(start));
     car.arm()?.set_angle(2, a.id2_angle_close, t.close_ms);
-    wait_arm(car, (t.close_ms + t.pad_ms) as u64)?;
+    car.wait((t.close_ms + t.pad_ms) as u64)?;
+    let closed = car.arm()?.query_position(2);
+    println!("TEN_CLOSED {} pulse={closed:?}", us(start));
     println!("LIFT {}", us(start));
     {
         let arm = car.arm()?;
         arm.set_angle(0, a.servo0_lift, t.lift_ms);
         arm.set_angle(1, a.servo1_lift, t.lift_ms);
     }
-    wait_arm(car, (t.lift_ms + t.pad_ms) as u64)?;
+    car.wait((t.lift_ms + t.pad_ms) as u64)?;
     let grip = crate::arm::verified_grip(car.arm()?.query_position(2), &a);
     println!("TEN_GRIP {} {grip:?}", us(start));
     sync_race_log();
@@ -296,7 +298,9 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     odom.omega,
                     action
                 );
-                if ctrl.phase == Phase::ChaseBall && image.boxes.len() > 1 {
+                if ctrl.phase == Phase::ChaseBall
+                    && (image.boxes.len() > 1 || action == HuntAction::Pick)
+                {
                     if let Some(e) = ctrl.estimate {
                         println!("TEN_AIM {now} cx={:.0} area={:.3}", e.cx, e.area);
                     }
@@ -307,12 +311,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 
             match action {
                 HuntAction::Drive(l, r) => car.m.drive(l, r),
-                HuntAction::Brake => {
-                    car.brake()?;
-                    if ctrl.phase == Phase::ChaseBall && image.boxes.len() > 1 {
-                        sync_race_log();
-                    }
-                }
+                HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);
