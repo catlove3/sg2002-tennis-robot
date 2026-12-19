@@ -48,13 +48,10 @@ fn read_joints(car: &mut Car, cfg: Config) -> Option<[f32; 3]> {
     angles(cfg, raw)
 }
 
-// Flush stdout (redirected to race.log) at key milestones so power-off never
-// leaves a zero-byte log on StarryOS.
+// Flush userspace stdout buffer into /tmp/race.log (tmpfs) without stalling
+// on SD card fsync or touching ext4 during an active race.
 fn sync_race_log() {
-    // SAFETY: fsync operates on a valid integer fd without borrowing Rust memory.
-    unsafe {
-        libc::fsync(libc::STDOUT_FILENO);
-    }
+    let _ = io::Write::flush(&mut io::stdout());
 }
 
 fn wait_arm(car: &Car, ms: u64) -> io::Result<()> {
@@ -216,17 +213,31 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     );
     sync_race_log();
     preflight(t, cfg)?;
-    let mut vision = Vision::open(t, start)?;
-    let mut car = Car::open(t, cfg, start, true)?;
+    // Verify TPU device exists before spawning UART/arm bring-up so QEMU or
+    // offline checks exit cleanly without touching chassis actuators.
+    ensure(
+        Path::new("/dev/cvi-tpu0").try_exists()?,
+        "missing /dev/cvi-tpu0",
+    )?;
+    // Overlap UART1/UART2 open + arm homing (~0.85 s) with Model 7 load + USB
+    // camera open (~0.97 s) to shave ~1.0 s off power-on to first wheel move.
+    let home_wait_ms = (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64;
+    let car_worker = thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || -> io::Result<Car> {
+            let mut car = Car::open(t, cfg, start, true)?;
+            home_arm(&mut car, cfg, t, home_wait_ms)?;
+            Ok(car)
+        })?;
+    let vision_res = Vision::open(t, start);
+    let car_res = car_worker
+        .join()
+        .map_err(|_| io::Error::other("car init thread"))?;
+    let mut vision = vision_res?;
+    let mut car = car_res?;
     println!("TRIAL_CLOCK unlimited");
 
     let run_result = (|| -> io::Result<(u32, u64)> {
-        home_arm(
-            &mut car,
-            cfg,
-            t,
-            (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64,
-        )?;
         let mut odom = EncoderOdom::new(t, cfg.motor.ppr);
         if let Ok((_, counts)) = car.m.counts() {
             odom.observe(us(start), counts);

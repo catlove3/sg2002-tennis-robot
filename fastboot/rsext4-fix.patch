@@ -1,0 +1,156 @@
+diff -ruN a/components/rsext4/src/blockdev/cached_device.rs b/components/rsext4/src/blockdev/cached_device.rs
+--- a/components/rsext4/src/blockdev/cached_device.rs	2026-12-20 01:24:00.060092539 +0800
++++ b/components/rsext4/src/blockdev/cached_device.rs	2026-12-20 01:24:00.064425872 +0800
+@@ -154,6 +154,21 @@
+             return Err(Ext4Error::buffer_too_small(buffer.len(), required_size));
+         }
+ 
++        // Flush any overlapping dirty cache entries before reading directly
++        // from the underlying device so callers (e.g. InodeCache RMW) never
++        // observe stale on-disk metadata.
++        let end_block = block_id.raw().saturating_add(u64::from(count));
++        for entry in self.entries.iter_mut() {
++            if entry.dirty
++                && let Some(bid) = entry.block_id
++                && bid.raw() >= block_id.raw()
++                && bid.raw() < end_block
++            {
++                self.dev.write(entry.buffer.as_slice(), bid, 1)?;
++                entry.dirty = false;
++            }
++        }
++
+         self.dev.read(buffer, block_id, count)
+     }
+ 
+diff -ruN a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/blockdev/journal.rs
+--- a/components/rsext4/src/blockdev/journal.rs	2026-12-20 01:24:00.064425872 +0800
++++ b/components/rsext4/src/blockdev/journal.rs	2026-12-20 01:24:00.064425872 +0800
+@@ -98,6 +98,61 @@
+             .expect("read target after auto commit");
+         assert_eq!(dev.buffer()[0], 1);
+     }
++
++    #[test]
++    fn auto_commit_respects_fragmented_journal_extent_mapping() {
++        let mut raw = MemBlockDev::new(256);
++        // Place sentinel bytes in gap blocks 30 (inode bitmap) and 46 (inode table).
++        raw.data[30 * BLOCK_SIZE..31 * BLOCK_SIZE].fill(0xAA);
++        raw.data[46 * BLOCK_SIZE..47 * BLOCK_SIZE].fill(0xBB);
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, raw, true);
++
++        // Fragmented journal extents skipping block 30 and blocks 46..99,
++        // matching the real SG2002 rootfs layout.
++        let mut mapping: Vec<AbsoluteBN> = (20..30).map(AbsoluteBN::new).collect();
++        mapping.extend((31..46).map(AbsoluteBN::new));
++        mapping.extend((100..160).map(AbsoluteBN::new));
++        let mut jsb = JournalSuperBllockS::default();
++        jsb.s_maxlen = mapping.len() as u32;
++        jsb.s_first = 1;
++        jsb.s_start = 1;
++        dev.set_journal_superblock_with_mapping(jsb, mapping)
++            .expect("install fragmented journal mapping");
++
++        let count = (JBD2_BUFFER_MAX + 2) as u32;
++        let mut updates = vec![0x55u8; count as usize * BLOCK_SIZE];
++        for idx in 0..count as usize {
++            updates[idx * BLOCK_SIZE] = (idx + 1) as u8;
++        }
++        dev.write_blocks(&updates, AbsoluteBN::new(200), count, true)
++            .expect("auto commit with fragmented journal");
++
++        let mut check = vec![0u8; BLOCK_SIZE];
++        dev.read_blocks(&mut check, AbsoluteBN::new(30), 1)
++            .expect("read gap block 30");
++        assert!(check.iter().all(|&b| b == 0xAA), "gap block 30 was overwritten");
++        dev.read_blocks(&mut check, AbsoluteBN::new(46), 1)
++            .expect("read gap block 46");
++        assert!(check.iter().all(|&b| b == 0xBB), "gap block 46 was overwritten");
++    }
++
++    #[test]
++    fn read_blocks_observes_uncommitted_journal_updates() {
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
++        dev.set_journal_superblock(JournalSuperBllockS::default(), AbsoluteBN::new(128));
++
++        let mut payload = vec![0u8; BLOCK_SIZE];
++        payload[0] = 0x42;
++        payload[BLOCK_SIZE - 1] = 0x99;
++        dev.write_blocks(&payload, AbsoluteBN::new(69), 1, true)
++            .expect("queue metadata block 69");
++
++        let mut got = vec![0u8; BLOCK_SIZE];
++        dev.read_blocks(&mut got, AbsoluteBN::new(69), 1)
++            .expect("read_blocks must see queued metadata");
++        assert_eq!(got[0], 0x42);
++        assert_eq!(got[BLOCK_SIZE - 1], 0x99);
++    }
+ }
+ 
+ /// Block device proxy that optionally routes metadata writes through JBD2.
+@@ -114,6 +169,7 @@
+     fn enqueue_journal_update(
+         system: &mut JBD2DEVSYSTEM,
+         raw_dev: &mut B,
++        journal_blocks: &[AbsoluteBN],
+         update: Jbd2Update,
+     ) -> Ext4Result<bool> {
+         if let Some(existing) = system
+@@ -127,7 +183,7 @@
+ 
+         let mut committed = false;
+         if system.commit_queue.len() >= JBD2_BUFFER_MAX {
+-            system.commit_transaction(raw_dev)?;
++            system.commit_transaction_with_mapping(raw_dev, journal_blocks)?;
+             committed = true;
+         }
+ 
+@@ -306,7 +362,7 @@
+         };
+         let raw_dev = self.inner.device_mut();
+ 
+-        let committed = Self::enqueue_journal_update(system, raw_dev, updates)?;
++        let committed = Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         if committed {
+             let _ = self.inner.invalidate_cache();
+         }
+@@ -340,14 +396,28 @@
+         self.inner.buffer_mut()
+     }
+ 
+-    /// Reads multiple blocks directly.
++    /// Reads multiple blocks while overlaying any uncommitted journaled metadata.
+     pub fn read_blocks(
+         &mut self,
+         buf: &mut [u8],
+         block_id: AbsoluteBN,
+         count: u32,
+     ) -> Ext4Result<()> {
+-        self.inner.read_blocks(buf, block_id, count)
++        self.inner.read_blocks(buf, block_id, count)?;
++        if self.journal_use
++            && let Some(system) = self.system.as_ref()
++        {
++            let start = block_id.raw();
++            let end = start.saturating_add(u64::from(count));
++            for queued in &system.commit_queue {
++                let q = queued.0.raw();
++                if q >= start && q < end {
++                    let off = ((q - start) as usize) * BLOCK_SIZE;
++                    buf[off..off + BLOCK_SIZE].copy_from_slice(&queued.1[..]);
++                }
++            }
++        }
++        Ok(())
+     }
+ 
+     /// Writes multiple blocks, optionally journaling metadata buffers.
+@@ -382,7 +452,7 @@
+             boxbuf[..].copy_from_slice(&buf[off..off + BLOCK_SIZE]);
+             let updates = Jbd2Update(block_id.checked_add(i)?, boxbuf);
+ 
+-            committed_any |= Self::enqueue_journal_update(system, raw_dev, updates)?;
++            committed_any |= Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         }
+         if committed_any {
+             let _ = self.inner.invalidate_cache();

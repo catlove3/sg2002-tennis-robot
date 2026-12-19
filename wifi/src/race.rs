@@ -9,7 +9,8 @@ const PARAMS: &str = "race.toml";
 const COUNT: &str = "race.count";
 const MODE: &str = "race.mode";
 const TEMP: &str = "race.stage";
-const LOG: &str = "race.log";
+const LOG: &str = "/tmp/race.log";
+const LEGACY_LOG: &str = "race.log";
 const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 // The AP may acquire its local address after the boot hook has run.
@@ -153,7 +154,7 @@ pub fn request(conn: &mut impl Read, action: u8, key: &str, size: usize) -> Resu
         }
         b'J' => {
             let off = u32::from_be_bytes(buf.try_into().unwrap()) as u64;
-            let mut f = File::open(LOG)?;
+            let mut f = File::open(LOG).or_else(|_| File::open(LEGACY_LOG))?;
             let len = f.metadata()?.len();
             need(off <= len && len <= 2_097_152, "log bounds")?;
             f.seek(SeekFrom::Start(off))?;
@@ -288,7 +289,12 @@ fn execute(mode: &str, boot: bool) -> Result<(String, bool)> {
     let key = sha_file(PARAMS)?;
     let next = count()?.checked_add(1).ok_or("counter overflow")?;
     let id = format!("{}-{next:08}", if boot { "boot" } else { "debug" });
-    commit(COUNT, next.to_string().as_bytes())?;
+    // Auto-boot runs keep ext4 strictly read-only: no temp-file inode churn in
+    // block 69 and no sync() stall before launching the mission. Interactive
+    // Wi-Fi debug runs still advance race.count for anti-replay protection.
+    if !boot {
+        commit(COUNT, next.to_string().as_bytes())?;
+    }
     let token = format!("{mode} {id} {key}");
     let mut console = Console::from_env();
     if console.enabled() {
@@ -323,8 +329,7 @@ fn execute(mode: &str, boot: bool) -> Result<(String, bool)> {
     if console.enabled() {
         let _ = writeln!(io::stdout(), "[R09] EXIT {result:?}");
     }
-    f.sync_all()?;
-    persist()?;
+    let _ = f.flush();
     Ok((id, result?.success()))
 }
 
@@ -427,5 +432,6 @@ mod tests {
         for op in [b'N', b'X'] {
             assert!(request(&mut io::empty(), op, ZERO, 20).is_err());
         }
+        assert_eq!(LOG, "/tmp/race.log");
     }
 }
