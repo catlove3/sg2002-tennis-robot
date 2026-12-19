@@ -134,7 +134,7 @@ fn execute_release(
     start: Instant,
     deposited_after: u32,
 ) -> io::Result<()> {
-    settle_wheels(car, odom, start)?;
+    car.brake()?;
     println!("OPEN {}", us(start));
     // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
     // lift pose so bending toward servo1_ready never sweeps into the bucket rim.
@@ -205,7 +205,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
-                stopped: odom.stopped(),
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
