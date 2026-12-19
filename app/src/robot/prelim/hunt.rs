@@ -1104,12 +1104,12 @@ impl HuntController {
             self.phase = Phase::Complete;
             return shift;
         }
-        // Minimal backoff (2.5 cm) keeps >= 7 cm pivot clearance from the bucket
-        // without ever backing blindly into an unmapped ball behind the drop spot.
-        let p_back_check = corrected_pose.p - Point::polar(0.06, corrected_pose.yaw);
-        let blocked_behind = self.balls.ball_behind(corrected_pose, 0.28)
-            || self.bounds.wall_margin(p_back_check) < 0.18;
-        self.backoff_goal_m = if blocked_behind { 0.0 } else { 0.025 };
+        // Back straight away from the bucket rim (~16 cm) while the arm stays
+        // raised at the lift pose so folding to ready or pivoting never clips
+        // or knocks over the bucket.
+        let p_back_check = corrected_pose.p - Point::polar(0.16, corrected_pose.yaw);
+        let wall_tight = self.bounds.wall_margin(p_back_check) < 0.17;
+        self.backoff_goal_m = if wall_tight { 0.08 } else { 0.16 };
 
         // Plan post-drop turn away from the bucket toward the best remembered ball.
         if let Some(next_ball) = self
@@ -1959,9 +1959,8 @@ impl HuntController {
         self.phase_dist += v.step_ds.abs();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
         let p_back = v.pose.p - Point::polar(0.08, v.pose.yaw);
-        let hit_guard = self.bounds.wall_margin(p_back) < 0.18
-            || self.balls.ball_behind(v.pose, 0.24);
-        if hit_guard || self.phase_dist >= self.backoff_goal_m || elapsed_us >= 600_000 {
+        let hit_guard = self.bounds.wall_margin(p_back) < 0.17;
+        if hit_guard || self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_100_000 {
             self.phase = Phase::PostDropTurn;
             self.phase_start_us = v.now_us;
             self.scan_turned = 0.0;

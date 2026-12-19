@@ -130,6 +130,8 @@ fn execute_release(
 ) -> io::Result<()> {
     settle_wheels(car, odom, start)?;
     println!("OPEN {}", us(start));
+    // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
+    // lift pose so bending toward servo1_ready never sweeps into the bucket rim.
     car.arm()?.set_angle(2, cfg.arm.id2_angle_open, t.open_ms);
     car.wait((t.open_ms + t.pad_ms) as u64)?;
     println!(
@@ -137,13 +139,6 @@ fn execute_release(
         us(start),
         deposited_after
     );
-    if deposited_after < TARGET_BALLS {
-        let arm = car.arm()?;
-        arm.set_angle(0, cfg.arm.servo0_ready, t.lift_ms.min(500));
-        arm.set_angle(1, cfg.arm.servo1_ready, t.lift_ms.min(500));
-        arm.set_angle(2, cfg.arm.id2_angle_open, t.open_ms.min(500));
-        car.wait((t.lift_ms.min(500) + t.pad_ms) as u64)?;
-    }
     if let Ok((_, counts)) = car.m.counts() {
         odom.sync_stationary(us(start), counts);
     }
@@ -176,6 +171,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         }
         let mut ctrl = HuntController::new(t, cfg, TARGET_BALLS);
         let mut last_phase = ctrl.phase;
+        let mut last_drop_pos: Option<court_predict::geom::Point> = None;
         let mut index = 0u64;
 
         loop {
@@ -208,6 +204,19 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             let action = ctrl.step(frame);
             let phase_changed = ctrl.phase != last_phase;
             if phase_changed {
+                if last_phase == Phase::PostDropBackoff && ctrl.phase == Phase::PostDropTurn {
+                    // Fold arm back to ready ONLY after backing clear of the bucket rim.
+                    if last_drop_pos
+                        .take()
+                        .is_some_and(|dp| (odom.pose.p - dp).norm() >= 0.10)
+                    {
+                        settle_wheels(&mut car, &mut odom, start)?;
+                        home_arm(&mut car, cfg, t, (t.lift_ms + t.pad_ms) as u64)?;
+                        if let Ok((_, counts)) = car.m.counts() {
+                            odom.sync_stationary(us(start), counts);
+                        }
+                    }
+                }
                 println!(
                     "TEN_PHASE {} {:?}->{:?} dep={}/{} map={}({}c) bin=({:.2},{:.2},conf={})",
                     now,
@@ -262,6 +271,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     execute_release(&mut car, &mut odom, cfg, t, start, next_dep)?;
                     let shift = ctrl.after_release(odom.pose, us(start));
                     odom.correct_position(shift);
+                    last_drop_pos = Some(odom.pose.p);
                     last_phase = ctrl.phase;
                     if ctrl.phase == Phase::Complete {
                         return Ok((ctrl.deposited, index));
