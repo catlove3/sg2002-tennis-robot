@@ -1864,33 +1864,10 @@ impl HuntController {
         self.reset_align();
     }
 
-    /// Controlled straight-line cruise boost (never touching calibrated `50`
-    /// during `execute_pick`, turns, or close approaches):
-    /// - Far straight `ChaseBall` (`area < 0.055`): scale up to `66` (~0.47 m/s)
-    /// - Far straight `ReturnToBin` (`area < 0.42`): scale up to `72` (~0.52 m/s)
-    pub(super) fn drive_scale(&self, left: i32, right: i32, _pose: Pose) -> i32 {
-        let base = self.cfg.motor.speed_scale;
-        if left < 75 || right < 75 || (left - right).abs() > 18 {
-            return base;
-        }
-        match self.phase {
-            Phase::ReturnToBin => {
-                if let Some(red) = self.bins.active_visible() {
-                    let brake = self.cfg.bucket.area_brake.max(0.10);
-                    let far = ((0.85 * brake - red.area_ratio) / (0.45 * brake)).clamp(0.0, 1.0);
-                    let max_ret = base.max(72);
-                    return base + ((max_ret - base) as f32 * far).round() as i32;
-                }
-                base
-            }
-            Phase::ChaseBall => {
-                if self.estimate.is_some_and(|e| e.area < 0.055) {
-                    return base.max(66);
-                }
-                base
-            }
-            _ => base,
-        }
+    /// Keep calibrated `base` motor scale across both outbound and return so
+    /// real-hardware SG2002 motion stays smooth, predictable, and never surges.
+    pub(super) fn drive_scale(&self, _left: i32, _right: i32, _pose: Pose) -> i32 {
+        self.cfg.motor.speed_scale
     }
 
     /// Called right after the arm completes a pick cycle.
@@ -2631,8 +2608,9 @@ impl HuntController {
         }
         self.backup_frames = 0;
 
-        // Shed excess speed on slippery tiles ONLY when moving very fast (> 0.20 m/s).
-        if area >= 0.24 && v.speed > 0.20 {
+        // Shed excess speed on slippery tiles BEFORE entering grab range
+        // (ONLY when moving fast > 0.14 m/s — never stops dead!).
+        if area >= 0.22 && v.speed > 0.14 {
             self.creep_stall_frames = 0;
             return HuntAction::Brake;
         }
@@ -2664,17 +2642,18 @@ impl HuntController {
         self.reset_align();
         self.preview = e.approach_area(Duration::from_secs_f32(ahead));
         let size = area.max(self.preview);
-        let mid_end = c.chase_mid_area;
+        let mid_end = c.chase_mid_area.min(0.085);
         let speed = if size < c.chase_far_area {
             self.creep_stall_frames = 0;
             self.t.far
         } else if size < mid_end {
             self.creep_stall_frames = 0;
-            let span = (mid_end - c.chase_far_area).max(0.01) * 0.5;
+            let span = (mid_end - c.chase_far_area).max(0.01) * 0.6;
             let frac = ((mid_end - size) / span).clamp(0.0, 1.0);
             self.t.near + ((self.t.mid - self.t.near) as f32 * frac).round() as i32
         } else {
-            // Brisk near-speed roll with immediate anti-stiction kick.
+            // Smooth near-speed roll with immediate anti-stiction kick
+            // so low battery or tile seams never cause hesitation.
             self.crawl_speed(v, self.t.near, self.t.mid)
         };
         let x = (e.cx + e.vx_px_s * ahead - aim as f32) as i32;
@@ -2839,14 +2818,15 @@ impl HuntController {
         }
         self.phase_dist += v.step_ds.abs();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
-        if self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_000_000 {
+        if self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_300_000 {
             self.phase = Phase::PostDropTurn;
             self.phase_start_us = v.now_us;
             self.scan_turned = 0.0;
             return HuntAction::Brake;
         }
-        // Snappy reverse torque (-58) pulls clear 22 cm in ~0.6 s.
-        self.steer(-self.cfg.chassis.backward_speed.max(58), 0)
+        // Brisk reverse torque (-50) guarantees clean pull-back even on low
+        // battery or smooth tiles without stalling near the bucket rim.
+        self.steer(-self.cfg.chassis.backward_speed.max(50), 0)
     }
 
     fn step_post_drop_turn(&mut self, v: &SensorFrame<'_>, playable: &[Detection]) -> HuntAction {
@@ -3498,10 +3478,11 @@ deposit_milli = 850
             cx: 320,
             cy: 150,
         });
-        // Sighted clear straight return boosts cleanly to 72!
-        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 72);
-        // Hard steering keeps calibrated base scale (50).
+        // Always keeps calibrated base scale (50) for smooth real-hardware control.
+        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
+        // Hard steering or wall proximity keeps calibrated base scale (50).
         assert_eq!(ctrl.drive_scale(100, 70, open_pose), 50);
+        assert_eq!(ctrl.drive_scale(100, 100, Pose::default()), 50);
         // Close to bucket (area_brake=0.50) tapers cleanly back to base scale (50).
         ctrl.bins.cands[0].visible.as_mut().unwrap().area_ratio = 0.45;
         assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
