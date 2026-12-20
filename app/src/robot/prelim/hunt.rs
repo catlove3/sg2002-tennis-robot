@@ -235,18 +235,23 @@ impl ArenaBounds {
     }
 
     /// True if a projected red blob at `z` (range `range`) can plausibly lie
-    /// inside the 2.4 m x 2.4 m arena rather than being a distant red door.
+    /// inside the 2.4 m x 2.4 m arena.
+    ///
+    /// IMPORTANT: Never reject a visible red bucket just because `ExactArena`
+    /// rotated/drifted on shiny ceramic tiles! In this blue-walled arena only
+    /// reject clearly out-of-bounds distant objects (`range > 3.80 m`), or
+    /// when `exact` is active reject ONLY extreme far-outside doors (`margin < -0.95`).
     pub(super) fn is_plausible_bin(&self, z: Point, range: f64, close_strong: bool) -> bool {
         if !z.x.is_finite() || !z.y.is_finite() {
             return false;
         }
-        if let Some(ex) = self.exact {
-            let tol = if close_strong { -0.55 } else { -0.40 };
-            return ex.wall_margin(z) >= tol && (close_strong || range <= 3.15);
+        if close_strong {
+            return true;
         }
-        // In Round-1 blind mode, NEVER reject a real corner-to-corner red bucket
-        // just because area-based range overestimates 2.5 m as 3.3 m!
-        close_strong || range <= 3.80
+        if let Some(ex) = self.exact {
+            return ex.wall_margin(z) >= -0.65 && range <= 3.15;
+        }
+        range <= 3.80
     }
 
     pub(super) fn center(&self) -> Point {
@@ -1753,6 +1758,9 @@ pub(super) struct HuntController {
     align_last_sign: i32,
     align_flip_count: u32,
     creep_stall_frames: u32,
+    spin_stall_frames: u32,
+    vis_progress_area: f32,
+    vis_progress_us: u64,
     last_fine_pivot: bool,
     pub fx_est: f64,
     prev_flow: Option<(f64, u64, bool)>,
@@ -1793,6 +1801,9 @@ impl HuntController {
             align_last_sign: 0,
             align_flip_count: 0,
             creep_stall_frames: 0,
+            spin_stall_frames: 0,
+            vis_progress_area: 0.0,
+            vis_progress_us: 0,
             last_fine_pivot: false,
             fx_est: FX_640,
             prev_flow: None,
@@ -1872,6 +1883,9 @@ impl HuntController {
         self.bin_scan_mode = false;
         self.active_detour = None;
         self.creep_stall_frames = 0;
+        self.spin_stall_frames = 0;
+        self.vis_progress_area = 0.0;
+        self.vis_progress_us = now_us;
         self.return_stall_count = 0;
         self.reset_align();
         self.phase_start_us = now_us;
@@ -1929,6 +1943,9 @@ impl HuntController {
         self.bin_scan_mode = false;
         self.active_detour = None;
         self.creep_stall_frames = 0;
+        self.spin_stall_frames = 0;
+        self.vis_progress_area = 0.0;
+        self.vis_progress_us = now_us;
         self.return_stall_count = 0;
         self.reset_align();
         self.phase_dist = 0.0;
@@ -1938,10 +1955,10 @@ impl HuntController {
             return shift;
         }
 
-        // Always back straight out 18 cm from the bucket rim (retracing the
-        // clear path we just drove forward) while keeping the arm raised high
-        // so folding to ready never knocks over a corner bucket.
-        self.backoff_goal_m = 0.18;
+        // Always back straight out 22 cm from the bucket rim at brisk reverse
+        // torque while keeping the arm lifted clear above the rim so folding
+        // to ready never hooks or knocks over a corner bucket.
+        self.backoff_goal_m = 0.22;
 
         let (bpts, bn) = self.bins.confirmed_positions();
         if let Some(next_ball) = self.balls.best_target(now_us, corrected_pose, &bpts[..bn]) {
@@ -1971,6 +1988,31 @@ impl HuntController {
         HuntAction::Drive(speed + bias, speed - bias)
     }
 
+    /// Adaptive anti-stiction in-place spin: starts at `base_spd` (at least
+    /// `t.search` / 32) and ramps smoothly (+8 every 2 stalled frames up to 62)
+    /// whenever low battery or tile seams hold the wheels stationary.
+    fn spin(&mut self, v: &SensorFrame<'_>, turn_right: i32, base_spd: i32) -> HuntAction {
+        if v.step_dyaw.abs() < 0.006 {
+            self.spin_stall_frames = self.spin_stall_frames.saturating_add(1).min(12);
+        } else {
+            self.spin_stall_frames = 0;
+        }
+        let boost = ((self.spin_stall_frames / 2) * 8) as i32;
+        let spd = (base_spd.max(32) + boost).min(62);
+        self.steer(0, turn_right.signum() * spd)
+    }
+
+    /// Adaptive anti-stiction forward crawl speed for close ball/bucket approach.
+    fn crawl_speed(&mut self, v: &SensorFrame<'_>, base: i32, cap: i32) -> i32 {
+        if v.speed.abs() < 0.020 {
+            self.creep_stall_frames = self.creep_stall_frames.saturating_add(1).min(12);
+        } else {
+            self.creep_stall_frames = 0;
+        }
+        let boost = ((self.creep_stall_frames / 2) * 8) as i32;
+        (base + boost).min(cap.min(68))
+    }
+
     fn reset_align(&mut self) {
         self.last_fine_pivot = false;
         self.align_stall_frames = 0;
@@ -1978,10 +2020,8 @@ impl HuntController {
         self.align_flip_count = 0;
     }
 
-    /// Real-hardware continuous fine alignment:
-    /// Never emits sub-50 ms pulses (SG2002 motors need ~150 ms to break
-    /// stiction). Drives continuously at a stiction-breaking turn speed
-    /// (`>= 24`) and brakes smoothly via angular-velocity lookahead.
+    /// Real-hardware continuous fine alignment with adaptive anti-stiction ramp:
+    /// Never uses low-torque sub-30 speeds that freeze on low battery or tiles.
     fn fine_pivot(
         &mut self,
         v: &SensorFrame<'_>,
@@ -1991,8 +2031,8 @@ impl HuntController {
         ahead: f64,
     ) -> HuntAction {
         if self.last_fine_pivot {
-            if v.step_dyaw.abs() < 0.004 {
-                self.align_stall_frames = self.align_stall_frames.saturating_add(1);
+            if v.step_dyaw.abs() < 0.006 {
+                self.align_stall_frames = self.align_stall_frames.saturating_add(1).min(12);
             } else {
                 self.align_stall_frames = 0;
             }
@@ -2007,7 +2047,7 @@ impl HuntController {
 
         if x_pred.abs() <= f64::from(dead_px)
             || (err_px as f64) * x_pred < 0.0
-            || (abs_err < 95 && v.omega.abs() > 0.30)
+            || (abs_err < 85 && v.omega.abs() > 0.38)
         {
             self.last_fine_pivot = false;
             return HuntAction::Brake;
@@ -2016,19 +2056,9 @@ impl HuntController {
         self.align_last_sign = sign;
         self.last_fine_pivot = true;
 
-        let min_turn = self.cfg.motor.min_speed.max(24).min(self.t.search);
-        let base_spd = if abs_err < 85 {
-            min_turn
-        } else if abs_err < 140 {
-            ((min_turn + self.t.search) / 2).max(min_turn)
-        } else {
-            self.t.search
-        };
-        let turn_spd = if self.align_stall_frames >= 2 {
-            self.t.search
-        } else {
-            base_spd
-        };
+        let base_spd = self.t.search.max(32);
+        let boost = ((self.align_stall_frames / 2) * 8) as i32;
+        let turn_spd = (base_spd + boost).min(60);
         self.steer(0, sign * turn_spd)
     }
 
@@ -2075,9 +2105,8 @@ impl HuntController {
         self.prev_flow = Some((cur_cx, v.now_us, is_bin));
     }
 
-    /// Navigate smoothly to a world waypoint while respecting the 2.4 m arena wall fence.
-    /// `is_pass_through`: true for intermediate detour waypoints so we never crawl at
-    /// `near` speed while breezing past a detour point.
+    /// Navigate smoothly to a world waypoint. Never spin-locks on drifted walls
+    /// (blind drive distances are strictly bounded in `SeekBall`/`Explore`).
     fn drive_to_point(
         &mut self,
         v: &SensorFrame<'_>,
@@ -2095,22 +2124,13 @@ impl HuntController {
             } else {
                 self.t.search
             };
-            return self.steer(0, turn_right * speed);
+            return self.spin(v, turn_right, speed);
         }
-        // Wall fence check: never push straight into an arena boundary when driving blind.
-        let p_ahead = v.pose.p + Point::polar(0.16, v.pose.yaw);
-        let cur_m = self.bounds.wall_margin(v.pose.p);
-        let next_m = self.bounds.wall_margin(p_ahead);
-        if next_m < 0.18 && next_m < cur_m {
-            self.active_detour = None;
-            let to_center = v.pose.predict(self.bounds.center()).bearing;
-            let turn_right = if to_center >= 0.0 { -1 } else { 1 };
-            return self.steer(0, turn_right * self.t.search);
-        }
+        self.spin_stall_frames = 0;
         let max_bias = self.cfg.chassis.turn_pulse_speed_diff.max(16);
         let bias = ((-err * 42.0) as i32).clamp(-max_bias, max_bias);
         let spd = if !is_pass_through && rel.range < 0.28 {
-            max_speed.min(self.t.near)
+            self.crawl_speed(v, max_speed.min(self.t.near), max_speed)
         } else {
             max_speed
         };
@@ -2189,8 +2209,8 @@ impl HuntController {
         // Physical wall/obstacle stall recovery (only when already triggered).
         if let Some(unstick) = self.stall.active_action(
             v,
-            self.cfg.chassis.backward_speed,
-            self.t.search,
+            self.cfg.chassis.backward_speed.max(45),
+            self.t.search.max(40),
         ) {
             return unstick;
         }
@@ -2228,32 +2248,56 @@ impl HuntController {
             Phase::Complete => HuntAction::Done,
         };
 
-        // Physical forward-stall unstick: ONLY triggers if commanding forward drive
-        // and both wheels physically stop moving for 0.85 s after advancing >= 4 cm.
-        if self.stall.check_blocked(v, action, self.t.track_mm) {
-            // If we stalled far from any confirmed bucket, record a physical
-            // arena wall contact so adaptive bounds learn real walls online.
+        // Visual no-progress snag detector (handles smooth ceramic tiles where
+        // wheels keep spinning against a blue corner wall so encoders don't stop!):
+        // ONLY activates when already close (bucket >= 0.20, ball >= 0.12) and
+        // area fails to grow by 15% over 3.2 s while commanding forward drive.
+        let mut visual_snagged = false;
+        let forward_cmd = matches!(action, HuntAction::Drive(l, r) if l > 0 && r > 0);
+        if forward_cmd {
+            let cur_vis_area = match self.phase {
+                Phase::ReturnToBin => self.bins.active_visible().map(|r| r.area_ratio).filter(|&a| a >= 0.20),
+                Phase::ChaseBall => self.estimate.map(|e| e.area).filter(|&a| a >= 0.12),
+                _ => None,
+            };
+            if let Some(a) = cur_vis_area {
+                if self.vis_progress_us == 0 || a >= self.vis_progress_area * 1.15 {
+                    self.vis_progress_area = a;
+                    self.vis_progress_us = v.now_us;
+                } else if v.now_us.saturating_sub(self.vis_progress_us) >= 3_200_000 {
+                    visual_snagged = true;
+                }
+            } else {
+                self.vis_progress_area = 0.0;
+                self.vis_progress_us = 0;
+            }
+        } else {
+            self.vis_progress_area = 0.0;
+            self.vis_progress_us = 0;
+        }
+
+        // Physical forward-stall OR close visual corner-snag unstick.
+        let encoder_blocked = self.stall.check_blocked(v, action, self.t.track_mm);
+        if encoder_blocked || visual_snagged {
             let near_confirmed_bin = self
                 .bins
                 .confirmed_pos()
                 .is_some_and(|bp| (bp - v.pose.p).norm() <= 0.45);
-            if !near_confirmed_bin {
+            if encoder_blocked && !near_confirmed_bin {
                 self.bounds.observe_wall_contact(v.pose);
             }
             let to_center = v.pose.predict(self.bounds.center()).bearing;
             self.stall.reverse_until = v.now_us + 550_000;
-            self.stall.turn_until = v.now_us + 1_100_000;
+            self.stall.turn_until = v.now_us + 1_050_000;
             self.stall.turn_dir = if to_center >= 0.0 { -1 } else { 1 };
             self.stall.reset_watch();
+            self.vis_progress_area = 0.0;
+            self.vis_progress_us = 0;
             self.active_detour = None;
             self.tracker.reset();
             self.estimate = None;
-            if self.phase == Phase::ReturnToBin {
+            if self.phase == Phase::ReturnToBin && encoder_blocked {
                 self.return_stall_count = self.return_stall_count.saturating_add(1);
-                // ONLY reject an unanchored tiny distant red blob (< 18%) if we
-                // physically slammed into the fence TWICE staring straight at it
-                // (e.g. red spectator/door outside the wall). Never blacklist
-                // on a single brush or after drop #1!
                 let staring_at_outside = !self.bins.is_anchored()
                     && self.bins.active_visible().is_some_and(|r| {
                         r.area_ratio < 0.18 && (r.cx - v.w / 2).abs() < 150
@@ -2273,12 +2317,13 @@ impl HuntController {
                 }
             }
             println!(
-                "TEN_BLOCKED {} {:?} anchored={}",
+                "TEN_BLOCKED {} {:?} anchored={} vis={}",
                 v.now_us,
                 self.phase,
-                self.bins.is_anchored()
+                self.bins.is_anchored(),
+                visual_snagged
             );
-            return self.steer(-self.cfg.chassis.backward_speed, 0);
+            return self.steer(-self.cfg.chassis.backward_speed.max(45), 0);
         }
 
         action
@@ -2407,7 +2452,7 @@ impl HuntController {
                 } else {
                     self.t.search
                 };
-                return self.steer(0, turn_right * spd);
+                return self.spin(v, turn_right, spd);
             } else {
                 self.phase_dist += v.step_ds.abs();
                 return self.drive_to_point(v, mem_pt, self.t.mid, false);
@@ -2425,7 +2470,7 @@ impl HuntController {
             self.explore_count = self.explore_count.saturating_add(1);
             return HuntAction::Brake;
         }
-        self.steer(0, self.search_side * self.t.search)
+        self.spin(v, self.search_side, self.t.search)
     }
 
     fn step_chase(
@@ -2576,18 +2621,9 @@ impl HuntController {
             let frac = ((c.chase_mid_area - size) / span).clamp(0.0, 1.0);
             self.t.near + ((self.t.mid - self.t.near) as f32 * frac).round() as i32
         } else {
-            // Smooth proven near-speed roll straight into Pick; if static
-            // friction ever holds the wheels at rest for 3 frames, nudge +6.
-            if v.speed.abs() < 0.015 {
-                self.creep_stall_frames = self.creep_stall_frames.saturating_add(1);
-            } else {
-                self.creep_stall_frames = 0;
-            }
-            if self.creep_stall_frames >= 3 {
-                (self.t.near + 6).min(self.t.mid)
-            } else {
-                self.t.near
-            }
+            // Smooth proven near-speed roll with adaptive anti-stiction ramp
+            // so low battery or tile seams can NEVER freeze in front of a ball.
+            self.crawl_speed(v, self.t.near, self.t.mid)
         };
         let x = (e.cx + e.vx_px_s * ahead - aim as f32) as i32;
         let max_b = c.turn_pulse_speed_diff.max(18);
@@ -2602,7 +2638,7 @@ impl HuntController {
     fn step_return(
         &mut self,
         v: &SensorFrame<'_>,
-        playable: &[Detection],
+        _playable: &[Detection],
         ahead: f64,
     ) -> HuntAction {
         // Optional short straight clearance backup before spinning when an
@@ -2663,47 +2699,16 @@ impl HuntController {
             }
 
             self.reset_align();
+            self.spin_stall_frames = 0;
             let next = x as f64 + v.omega * ahead * fx;
             let max_b = cfg.max_bias.max(20);
-            let mut bias = if x.abs() <= 14 {
+            let bias = if x.abs() <= 14 {
                 0
             } else {
                 ((next / 5.0) as i32).clamp(-max_b, max_b)
             };
-            // Gentle live-ball nudge while keeping eyes locked on the red bucket:
-            // if a loose floor ball sits right in front of the bumper before the
-            // close bucket zone, curve mildly around it without ever diving blind.
-            if r.area_ratio < 0.35 && !playable.is_empty() {
-                let frame_area = (v.w * v.h).max(1) as f32;
-                let cx_mid = v.w as f32 * 0.5;
-                if let Some((_, bdx)) = playable
-                    .iter()
-                    .filter_map(|d| {
-                        let ea = if ball_bottom_clipped(d, v.h) {
-                            (d.bbox.w * d.bbox.w) / frame_area
-                        } else {
-                            (d.bbox.w * d.bbox.h) / frame_area
-                        };
-                        let dx = d.bbox.x - cx_mid;
-                        (ea >= 0.055 && dx.abs() < 120.0).then_some((ea, dx))
-                    })
-                    .max_by(|a, b| a.0.total_cmp(&b.0))
-                {
-                    let dodge = if bdx >= 0.0 { -22 } else { 22 };
-                    bias = dodge;
-                }
-            }
             let drive_spd = if near {
-                if v.speed.abs() < 0.015 {
-                    self.creep_stall_frames = self.creep_stall_frames.saturating_add(1);
-                } else {
-                    self.creep_stall_frames = 0;
-                }
-                if self.creep_stall_frames >= 3 {
-                    (self.t.creep + 6).min(self.t.carry)
-                } else {
-                    self.t.creep
-                }
+                self.crawl_speed(v, self.t.creep, self.t.carry)
             } else {
                 self.creep_stall_frames = 0;
                 self.t.carry
@@ -2712,10 +2717,7 @@ impl HuntController {
         }
 
         // Red bucket not currently visible in camera FOV:
-        // ALWAYS turn in place FIRST toward our remembered bucket direction
-        // (never drive forward blindly into blue walls!). Since the red bucket
-        // is visible from up to 2.8 m (area >= 0.004), turning toward it or
-        // spinning 360° in place acquires it directly without wall hits.
+        // ALWAYS turn in place FIRST toward our remembered bucket direction.
         self.brake_frames = 0;
         self.reset_align();
         if !self.bin_scan_mode {
@@ -2729,7 +2731,7 @@ impl HuntController {
                         self.t.search
                     };
                     let turn_right = if err >= 0.0 { -1 } else { 1 };
-                    return self.steer(0, turn_right * speed);
+                    return self.spin(v, turn_right, speed);
                 }
                 self.bin_miss_frames = self.bin_miss_frames.saturating_add(1);
                 if self.bin_miss_frames >= 4 {
@@ -2737,15 +2739,17 @@ impl HuntController {
                     self.bin_miss_frames = 0;
                     self.scan_turned = 0.0;
                     self.phase_dist = 0.0;
+                    self.phase_start_us = v.now_us;
                     self.turn_dir = if err >= 0.0 { -1 } else { 1 };
                 }
                 let turn_right = if err >= 0.0 { -1 } else { 1 };
-                return self.steer(0, turn_right * self.t.search);
+                return self.spin(v, turn_right, self.t.search);
             } else {
                 self.bin_scan_mode = true;
                 self.bin_miss_frames = 0;
                 self.scan_turned = 0.0;
                 self.phase_dist = 0.0;
+                self.phase_start_us = v.now_us;
                 self.turn_dir = self.search_side;
             }
         }
@@ -2753,19 +2757,23 @@ impl HuntController {
         // Clean 360° visual scan in place for the single red bucket.
         self.scan_turned += v.step_dyaw.abs();
         if self.scan_turned >= 6.4 {
-            // Only if a full 360° sweep saw zero red pixels at all (e.g. tucked
-            // deep in a corner), step gently 40 cm toward the arena interior
-            // and scan 360° again.
+            // Only if a full 360° sweep saw zero red pixels at all, nudge up
+            // to 40 cm / 1.4 s toward the arena center and scan 360° again.
             self.phase_dist += v.step_ds.abs();
             let scan_goal = self.bounds.center();
-            if self.phase_dist < 0.40 && (scan_goal - v.pose.p).norm() > 0.25 {
+            let scan_elap = v.now_us.saturating_sub(self.phase_start_us);
+            if self.phase_dist < 0.40
+                && scan_elap < 7_500_000
+                && (scan_goal - v.pose.p).norm() > 0.25
+            {
                 return self.drive_to_point(v, scan_goal, self.t.mid, false);
             }
             self.explore_count = self.explore_count.wrapping_add(1);
             self.phase_dist = 0.0;
             self.scan_turned = 0.0;
+            self.phase_start_us = v.now_us;
         }
-        self.steer(0, self.turn_dir * self.t.search)
+        self.spin(v, self.turn_dir, self.t.search)
     }
 
     fn step_post_drop_backoff(&mut self, v: &SensorFrame<'_>) -> HuntAction {
@@ -2778,13 +2786,15 @@ impl HuntController {
         }
         self.phase_dist += v.step_ds.abs();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
-        if self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_200_000 {
+        if self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_300_000 {
             self.phase = Phase::PostDropTurn;
             self.phase_start_us = v.now_us;
             self.scan_turned = 0.0;
             return HuntAction::Brake;
         }
-        self.steer(-self.cfg.chassis.backward_speed, 0)
+        // Brisk reverse torque (-50) guarantees clean pull-back even on low
+        // battery or smooth tiles without stalling near the bucket rim.
+        self.steer(-self.cfg.chassis.backward_speed.max(50), 0)
     }
 
     fn step_post_drop_turn(&mut self, v: &SensorFrame<'_>, playable: &[Detection]) -> HuntAction {
@@ -2805,7 +2815,7 @@ impl HuntController {
             return HuntAction::Brake;
         }
         let speed = self.t.return_turn.max(self.t.search);
-        self.steer(0, self.turn_dir * speed)
+        self.spin(v, self.turn_dir, speed)
     }
 
     fn step_explore(&mut self, v: &SensorFrame<'_>, playable: &[Detection]) -> HuntAction {

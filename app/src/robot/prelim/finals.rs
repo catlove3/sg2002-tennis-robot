@@ -157,11 +157,16 @@ fn execute_release(
     deposited_after: u32,
 ) -> io::Result<()> {
     car.brake()?;
+    car.wait(100)?;
     println!("OPEN {}", us(start));
-    // Only open the jaw while over the bucket: keep servo0/servo1 raised at the
-    // lift pose so folding toward servo1_ready never sweeps into the bucket rim.
+    // Open the jaw high over the bucket, then lift shoulder servo0 ~14 deg
+    // higher before backing out so the open claw can NEVER snag the bucket
+    // rim or lift the front wheels off the floor.
     car.arm()?.set_angle(2, cfg.arm.id2_angle_open, t.open_ms);
     wait_arm(car, (t.open_ms + t.pad_ms) as u64)?;
+    let clear_s0 = (cfg.arm.servo0_lift - 14.0).max(115.0);
+    car.arm()?.set_angle(0, clear_s0, 260);
+    wait_arm(car, 280)?;
     println!(
         "RELEASE_CYCLE {} ten={} verify_bottom_impact_in_video",
         us(start),
