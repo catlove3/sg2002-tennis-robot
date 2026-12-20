@@ -40,8 +40,8 @@ const FX_640: f64 = 584.0;
 const BALL_DIAMETER_M: f64 = 0.067;
 const BIN_DIAMETER_M: f64 = 0.190;
 const CAM_FORWARD_M: f64 = 0.055;
-const GRAB_REACH_M: f64 = 0.210;
-const DROP_REACH_M: f64 = 0.300;
+pub(super) const GRAB_REACH_M: f64 = 0.210;
+pub(super) const DROP_REACH_M: f64 = 0.300;
 const ARENA_SIZE_M: f64 = 2.40;
 const MAX_TRACKS: usize = 24;
 

@@ -7,12 +7,15 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cruise55", action="store_true")
+parser.add_argument("--auto55", action="store_true")
 parser.add_argument("prior", nargs="?", type=Path)
 args = parser.parse_args()
 fastboot = Path(__file__).resolve().parents[3] / ".local/fastboot"
 base = fastboot / "ten-single-final/card"
 profile = "photo" if args.prior else "blind"
-if args.cruise55:
+if args.auto55:
+    profile += "-auto55"
+elif args.cruise55:
     profile += "-55"
 output = fastboot / "ten-random20" / profile
 output.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -22,13 +25,15 @@ shutil.copyfile(base / "after-field2-v2-fast.ext4", image)
 # Work exclusively on this copy. The 3:55 app starts map-free without prior.toml.
 prior = "/root/phase2-inbox/prior.toml"
 commands = [f"rm {prior}"]
-if args.cruise55:
-    shutil.copyfile(fastboot / "ten-cruise55/out/prelim", output / "prelim")
+if args.auto55 or args.cruise55:
+    build = "ten-auto55" if args.auto55 else "ten-cruise55"
+    shutil.copyfile(fastboot / build / "out/prelim", output / "prelim")
     commands += ["rm /usr/bin/prelim", "write prelim /usr/bin/prelim",
                  "sif /usr/bin/prelim mode 0100755"]
-if args.prior:
-    shutil.copyfile(args.prior, output / "prior.toml")
-    commands.append(f"write prior.toml {prior}")
+if args.auto55 or args.prior:
+    data = args.prior.read_bytes() if args.prior else b""
+    (output / "prior.toml").write_bytes(data.ljust(512) if args.auto55 else data)
+    commands += [f"write prior.toml {prior}", f"sif {prior} mode 0100600"]
 subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=output,
                input="\n".join(commands) + "\n", text=True, check=True)
 subprocess.run(["e2fsck", "-fn", image], check=True)

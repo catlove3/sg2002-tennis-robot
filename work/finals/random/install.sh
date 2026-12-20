@@ -4,13 +4,14 @@ set -eu
 cd "$(dirname "$0")/../../.."
 profile=blind
 suffix=
-if [[ ${1:-} == --cruise55 ]]; then
-    suffix=-55
-    shift
-fi
+flags=()
+case ${1:-} in
+    --cruise55) suffix=-55; flags=("$1"); shift ;;
+    --auto55) suffix=-auto55; flags=("$1"); shift ;;
+esac
 if (( $# )); then
     profile=photo
-    python3 work/finals/random/prepare.py ${suffix:+--cruise55} "$1"
+    python3 work/finals/random/prepare.py "${flags[@]}" "$1"
 fi
 profile+=$suffix
 dir=/mnt/c/Users/USER/AppData/Local/aka00-device/fastboot-20261218/random20-$profile
