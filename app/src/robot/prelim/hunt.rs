@@ -1864,10 +1864,11 @@ impl HuntController {
         self.reset_align();
     }
 
-    /// Keep calibrated `base` motor scale across both outbound and return so
-    /// real-hardware SG2002 motion stays smooth, predictable, and never surges.
-    pub(super) fn drive_scale(&self, _left: i32, _right: i32, _pose: Pose) -> i32 {
-        self.cfg.motor.speed_scale
+    /// Add five PWM points on fast, nearly straight runs to the ball or bucket.
+    pub(super) fn drive_scale(&self, left: i32, right: i32, _pose: Pose) -> i32 {
+        let cruise = matches!(self.phase, Phase::ChaseBall | Phase::ReturnToBin)
+            && left.min(right) >= 90;
+        self.cfg.motor.speed_scale + if cruise { 5 } else { 0 }
     }
 
     /// Called right after the arm completes a pick cycle.
@@ -3454,38 +3455,20 @@ deposit_milli = 850
     }
 
     #[test]
-    fn asymmetric_speed_boosts_clear_return_only() {
+    fn cruise_boost_only_changes_fast_forward_motion() {
         let (t, cfg) = test_tune_and_cfg();
         let mut ctrl = HuntController::new(t, cfg, 10);
-        ctrl.bounds
-            .set_exact(ExactArena::from_start_mm(1200.0, 2220.0, 0.0));
-        let open_pose = Pose {
-            p: Point::new(0.80, 0.0),
-            yaw: 0.0,
-        };
-        // Outbound chase always keeps calibrated base scale (50).
-        ctrl.phase = Phase::ChaseBall;
-        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
-        // Sighted clear straight return in open arena boosts gently to 65!
-        ctrl.phase = Phase::ReturnToBin;
-        ctrl.bins.seed_prior(Point::new(1.80, 0.0));
-        ctrl.bins.cands[0].visible = Some(BucketResult {
-            area_ratio: 0.10,
-            x: 270,
-            y: 60,
-            w: 100,
-            h: 180,
-            cx: 320,
-            cy: 150,
-        });
-        // Always keeps calibrated base scale (50) for smooth real-hardware control.
-        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
-        // Hard steering or wall proximity keeps calibrated base scale (50).
-        assert_eq!(ctrl.drive_scale(100, 70, open_pose), 50);
-        assert_eq!(ctrl.drive_scale(100, 100, Pose::default()), 50);
-        // Close to bucket (area_brake=0.50) tapers cleanly back to base scale (50).
-        ctrl.bins.cands[0].visible.as_mut().unwrap().area_ratio = 0.45;
-        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
+        let pose = Pose::default();
+        assert_eq!(ctrl.drive_scale(94, 94, pose), 50);
+        for phase in [Phase::ChaseBall, Phase::ReturnToBin] {
+            ctrl.phase = phase;
+            assert_eq!(ctrl.drive_scale(100, 100, pose), 55);
+            assert_eq!(ctrl.drive_scale(90, 100, pose), 55);
+            assert_eq!(ctrl.drive_scale(100, 89, pose), 50);
+            assert_eq!(ctrl.drive_scale(46, 46, pose), 50);
+            assert_eq!(ctrl.drive_scale(-50, -50, pose), 50);
+            assert_eq!(ctrl.drive_scale(-62, 62, pose), 50);
+        }
     }
 
     #[test]

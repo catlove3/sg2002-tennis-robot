@@ -4,6 +4,7 @@ fn random_corner_pairs() {
     let center = Point::new(1.2, 1.2);
     let mut complete = [0; 2];
     let mut balls = [0; 2];
+    let mut seconds = [0.0; 2];
     for car in 0..4 {
         for bucket in 0..4 {
             let axis = car as f64 * FRAC_PI_2;
@@ -29,8 +30,9 @@ fn random_corner_pairs() {
                 assert_eq!(photo.balls.len(), 10);
                 for (mode, plan) in [None, Some(&photo)].into_iter().enumerate() {
                     let slip = [-0.03, 0.0, 0.03, 0.04][k as usize];
-                    let (n, _, diag) = run_sim_episode(seed, start, bin, None, slip, 584., 0.05, k == 3, plan);
+                    let (n, elapsed, diag) = run_sim_episode(seed, start, bin, None, slip, 584., 0.05, k == 3, plan);
                     balls[mode] += n;
+                    seconds[mode] += elapsed;
                     complete[mode] += usize::from(n == 10);
                     if n != 10 {
                         println!("seed={seed} car={car} bucket={bucket} photo={mode} n={n} {diag}");
@@ -39,5 +41,5 @@ fn random_corner_pairs() {
             }
         }
     }
-    println!("blind/photo complete={complete:?}/64 balls={balls:?}/640");
+    println!("blind/photo complete={complete:?}/64 balls={balls:?}/640 mean_s={:?}", seconds.map(|s| s / 64.0));
 }

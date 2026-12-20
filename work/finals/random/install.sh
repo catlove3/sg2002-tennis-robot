@@ -3,10 +3,16 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 profile=blind
-if (( $# )); then
-    python3 work/finals/random/prepare.py "$1"
-    profile=photo
+suffix=
+if [[ ${1:-} == --cruise55 ]]; then
+    suffix=-55
+    shift
 fi
+if (( $# )); then
+    profile=photo
+    python3 work/finals/random/prepare.py ${suffix:+--cruise55} "$1"
+fi
+profile+=$suffix
 dir=/mnt/c/Users/USER/AppData/Local/aka00-device/fastboot-20261218/random20-$profile
 mkdir -p "$dir"
 cp .local/fastboot/ten-random20/"$profile"/{InstallRandom.ps1,random.ext4} "$dir/"
