@@ -177,10 +177,7 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
     const FULL: u64 = 4096;
     phase_changed
         || index < FULL
-        || !matches!(
-            action,
-            HuntAction::Drive(..) | HuntAction::Pulse(..) | HuntAction::Brake
-        )
+        || !matches!(action, HuntAction::Drive(..) | HuntAction::Brake)
         || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
 }
 
@@ -223,22 +220,13 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
         Path::new("/dev/cvi-tpu0").try_exists()?,
         "missing /dev/cvi-tpu0",
     )?;
-    // Overlap UART1/UART2 open + arm homing (~0.85 s) with Model 7 load + USB
-    // camera open (~0.97 s) to shave ~1.0 s off power-on to first wheel move.
+    // Proven sequential bring-up on SG2002: open TPU + USB camera first, then
+    // open motor/arm UARTs and home the arm so the 350 ms motor watchdog never
+    // races against CPU-heavy model loading or USB enumeration.
+    let mut vision = Vision::open(t, start)?;
+    let mut car = Car::open(t, cfg, start, true)?;
     let home_wait_ms = (t.lift_ms.max(t.open_ms) + t.pad_ms) as u64;
-    let car_worker = thread::Builder::new()
-        .stack_size(256 * 1024)
-        .spawn(move || -> io::Result<Car> {
-            let mut car = Car::open(t, cfg, start, true)?;
-            home_arm(&mut car, cfg, t, home_wait_ms)?;
-            Ok(car)
-        })?;
-    let vision_res = Vision::open(t, start);
-    let car_res = car_worker
-        .join()
-        .map_err(|_| io::Error::other("car init thread"))?;
-    let mut vision = vision_res?;
-    let mut car = car_res?;
+    home_arm(&mut car, cfg, t, home_wait_ms)?;
     println!("TRIAL_CLOCK unlimited");
 
     let run_result = (|| -> io::Result<(u32, u64)> {
@@ -280,7 +268,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
-                stopped: odom.stopped(),
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
@@ -301,16 +288,12 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             let phase_changed = ctrl.phase != last_phase;
             if phase_changed {
                 if last_phase == Phase::PostDropBackoff && ctrl.phase == Phase::PostDropTurn {
-                    // Fold arm back to ready ONLY after backing clear of the bucket rim.
-                    if last_drop_pos
-                        .take()
-                        .is_some_and(|dp| (odom.pose.p - dp).norm() >= 0.10)
-                    {
-                        settle_wheels(&mut car, &mut odom, start)?;
-                        home_arm(&mut car, cfg, t, (t.lift_ms + t.pad_ms) as u64)?;
-                        if let Ok((_, counts)) = car.m.counts() {
-                            odom.sync_stationary(us(start), counts);
-                        }
+                    // Always fold arm back to ready after backing clear of the bucket rim.
+                    let _ = last_drop_pos.take();
+                    settle_wheels(&mut car, &mut odom, start)?;
+                    home_arm(&mut car, cfg, t, (t.lift_ms + t.pad_ms) as u64)?;
+                    if let Ok((_, counts)) = car.m.counts() {
+                        odom.sync_stationary(us(start), counts);
                     }
                 }
                 let bp = ctrl.active_bin_goal().unwrap_or_default();
@@ -371,7 +354,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     let scale = ctrl.drive_scale(l, r, odom.pose);
                     car.m.drive_scaled(l, r, scale);
                 }
-                HuntAction::Pulse(l, r, ms) => car.pulse(l, r, u64::from(ms), 0)?,
                 HuntAction::Brake => car.brake()?,
                 HuntAction::Pick => {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;

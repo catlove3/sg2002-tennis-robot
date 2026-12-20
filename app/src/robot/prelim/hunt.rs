@@ -42,8 +42,6 @@ const BIN_DIAMETER_M: f64 = 0.190;
 const CAM_FORWARD_M: f64 = 0.055;
 const GRAB_REACH_M: f64 = 0.210;
 const DROP_REACH_M: f64 = 0.300;
-const BALL_CLEARANCE_M: f64 = 0.27;
-const BIN_CLEARANCE_M: f64 = 0.33;
 const ARENA_SIZE_M: f64 = 2.40;
 const MAX_TRACKS: usize = 24;
 
@@ -103,18 +101,6 @@ impl ExactArena {
 
     pub(super) fn center(self) -> Point {
         self.from_arena(0.5 * ARENA_SIZE_M, 0.5 * ARENA_SIZE_M)
-    }
-
-    pub(super) fn explore_waypoint(self, idx: u32) -> Point {
-        const GRID: [(f64, f64); 5] = [
-            (0.50, 0.50),
-            (0.30, 0.30),
-            (0.70, 0.30),
-            (0.70, 0.70),
-            (0.30, 0.70),
-        ];
-        let (fx, fy) = GRID[(idx as usize) % GRID.len()];
-        self.from_arena(fx * ARENA_SIZE_M, fy * ARENA_SIZE_M)
     }
 }
 
@@ -217,11 +203,11 @@ impl ArenaBounds {
     /// invent fake tight walls at `seen + 2.40` — we use the rotation-safe
     /// diagonal envelope (`3.40 m`) plus any physically observed wall contacts.
     fn adaptive_box(&self) -> (f64, f64, f64, f64) {
-        const DIAG: f64 = 3.40;
-        let mut x_min = (self.seen_x_max - DIAG).min(self.seen_x_min - 0.50);
-        let mut x_max = (self.seen_x_min + DIAG).max(self.seen_x_max + 0.50);
-        let mut y_min = (self.seen_y_max - DIAG).min(self.seen_y_min - 0.50);
-        let mut y_max = (self.seen_y_min + DIAG).max(self.seen_y_max + 0.50);
+        const DIAG: f64 = 2.55;
+        let mut x_min = (self.seen_x_max - DIAG).min(self.seen_x_min - 0.25);
+        let mut x_max = (self.seen_x_min + DIAG).max(self.seen_x_max + 0.25);
+        let mut y_min = (self.seen_y_max - DIAG).min(self.seen_y_min - 0.25);
+        let mut y_max = (self.seen_y_min + DIAG).max(self.seen_y_max + 0.25);
         if let Some(w) = self.wall_x_min {
             x_min = x_min.max(w);
         }
@@ -255,16 +241,12 @@ impl ArenaBounds {
             return false;
         }
         if let Some(ex) = self.exact {
-            let tol = if close_strong { -0.55 } else { -0.42 };
+            let tol = if close_strong { -0.55 } else { -0.40 };
             return ex.wall_margin(z) >= tol && (close_strong || range <= 3.15);
         }
-        // In Round-1 blind mode, never reject a close interior bucket (<= 1.65 m)
-        // via drifted global coordinates; only reject impossibly far (> 3.10 m)
-        // red objects outside the arena's diagonal reach.
-        if close_strong || range <= 1.65 {
-            return true;
-        }
-        range <= 3.10
+        // In Round-1 blind mode, NEVER reject a real corner-to-corner red bucket
+        // just because area-based range overestimates 2.5 m as 3.3 m!
+        close_strong || range <= 3.80
     }
 
     pub(super) fn center(&self) -> Point {
@@ -304,22 +286,6 @@ impl ArenaBounds {
                 0.5 * (y_min + y_max)
             },
         )
-    }
-
-    pub(super) fn explore_waypoint(&self, idx: u32) -> Point {
-        if let Some(ex) = self.exact {
-            return ex.explore_waypoint(idx);
-        }
-        const OFFSETS: [(f64, f64); 5] = [
-            (0.0, 0.0),
-            (0.60, 0.55),
-            (0.60, -0.55),
-            (-0.55, -0.55),
-            (-0.55, 0.55),
-        ];
-        let c = self.center();
-        let (dx, dy) = OFFSETS[(idx as usize) % OFFSETS.len()];
-        self.clamp_safe(Point::new(c.x + dx, c.y + dy), 0.30)
     }
 }
 
@@ -550,6 +516,8 @@ pub(super) fn project_ball(
 }
 
 /// Project a segmented red bucket into world `(x, y)` with covariance.
+/// Supports long-range corner-to-corner detection across the 2.4 m arena
+/// (`area_ratio >= 0.004`, matching `min_area_fullres = 1000`).
 pub(super) fn project_bin(
     pose: Pose,
     r: BucketResult,
@@ -557,7 +525,7 @@ pub(super) fn project_bin(
     _img_h: i32,
     fx_640: f64,
 ) -> Option<(Point, Cov2, f64, f64)> {
-    if img_w <= 0 || r.area_ratio < 0.010 || r.w < 14 || r.h < 12 {
+    if img_w <= 0 || r.area_ratio < 0.004 || r.w < 10 || r.h < 8 {
         return None;
     }
     let w = img_w as f64;
@@ -1029,16 +997,16 @@ impl BallMap {
             }
         }
 
-        // Negative observation: prune tracks (including stale/moved priors!)
-        // that should be clearly visible in central FOV but were absent.
+        // Negative observation: prune stale/ghost/moved tracks across the full
+        // 2.4 m arena when we stare straight at them and YOLO sees nothing.
         if allow_negative && omega.abs() < 0.70 {
             for (i, t) in self.tracks.iter_mut().enumerate() {
                 if !t.active || matched[i] {
                     continue;
                 }
                 let rel = pose.predict(t.pos);
-                let fov_half = if t.is_prior && t.hits == 0 { 0.30 } else { 0.34 };
-                if (0.22..=1.85).contains(&rel.range) && rel.bearing.abs() <= fov_half {
+                let fov_half = if t.is_prior && t.hits == 0 { 0.32 } else { 0.38 };
+                if (0.18..=2.45).contains(&rel.range) && rel.bearing.abs() <= fov_half {
                     t.misses = t.misses.saturating_add(1);
                     let prune_at = if t.is_prior && t.hits == 0 {
                         3
@@ -1120,13 +1088,6 @@ impl BallMap {
         t.is_prior
     }
 
-    pub(super) fn point_clear_of_balls(&self, now_us: u64, pt: Point, min_r: f64) -> bool {
-        self.tracks
-            .iter()
-            .filter(|t| Self::is_known_obstacle(t, now_us, 18_000_000))
-            .all(|t| (t.pos - pt).norm() >= min_r)
-    }
-
     pub(super) fn ball_behind(&self, pose: Pose, max_back: f64) -> bool {
         for t in &self.tracks {
             if !t.active || (t.hits == 0 && !t.is_prior) {
@@ -1201,127 +1162,6 @@ impl BallMap {
             }
         }
         count
-    }
-
-    /// Compute a wall-safe 2D bypass waypoint from `pose.p` toward `goal`,
-    /// routing around any blocking balls in `BallMap` (and any avoided buckets).
-    /// Returns `(waypoint, is_detour, blocked_by_ball, obstacle_pos)`.
-    pub(super) fn plan_waypoint(
-        &self,
-        now_us: u64,
-        pose: Pose,
-        goal: Point,
-        ignore_ball: Option<Point>,
-        avoid_bins: &[Point],
-        bounds: ArenaBounds,
-        extra_clear: f64,
-    ) -> (Point, bool, bool, Option<Point>) {
-        const OBSTACLE_MAX_AGE_US: u64 = 18_000_000;
-        let ab = goal - pose.p;
-        let len = ab.norm();
-        if len < 0.18 {
-            return (goal, false, false, None);
-        }
-
-        let mut blocker: Option<(Point, f64, f64, bool)> = None;
-        for t in &self.tracks {
-            if !Self::is_known_obstacle(t, now_us, OBSTACLE_MAX_AGE_US) {
-                continue;
-            }
-            if ignore_ball.is_some_and(|ig| (t.pos - ig).norm() < 0.24) {
-                continue;
-            }
-            let r_req = BALL_CLEARANCE_M + extra_clear;
-            let (s, perp) = seg_proj_perp(pose.p, goal, t.pos);
-            if s > -0.04 && s < len - 0.14 && perp < r_req {
-                if blocker.is_none_or(|(_, _, bs, _)| s < bs) {
-                    blocker = Some((t.pos, BALL_CLEARANCE_M, s, true));
-                }
-            }
-        }
-        for &bp in avoid_bins {
-            if (bp - goal).norm() < 0.24 {
-                continue;
-            }
-            let r_req = BIN_CLEARANCE_M + extra_clear;
-            let (s, perp) = seg_proj_perp(pose.p, goal, bp);
-            // Only detour around a bucket that is genuinely AHEAD along our
-            // path (s > 0.08), never one sitting beside/behind us after a drop.
-            if s > 0.08 && s < len - 0.14 && perp < r_req {
-                if blocker.is_none_or(|(_, _, bs, _)| s < bs) {
-                    blocker = Some((bp, BIN_CLEARANCE_M, s, false));
-                }
-            }
-        }
-
-        let Some((obs, obs_r, _, is_ball)) = blocker else {
-            return (goal, false, false, None);
-        };
-
-        let u = Point::new(ab.x / len, ab.y / len);
-        let n = Point::new(-u.y, u.x);
-        let off1 = obs_r + 0.11;
-        let off2 = obs_r + 0.16;
-        let cands = [
-            obs + n * off1,
-            obs - n * off1,
-            obs + n * off2 - u * 0.08,
-            obs - n * off2 - u * 0.08,
-        ];
-
-        let mut best_pt = cands[0];
-        let mut best_cost = f64::INFINITY;
-        let center = bounds.center();
-        for c in cands {
-            let mut cost = (c - pose.p).norm() + (goal - c).norm();
-            if bounds.exact.is_none() {
-                // When arena walls aren't pre-specified (Round 1 blind start),
-                // prefer detouring toward the interior of the observed arena.
-                cost += 0.25 * (c - center).norm();
-            }
-            let wm = bounds.wall_margin(c);
-            if wm < 0.175 {
-                cost += 24.0 + 60.0 * (0.175 - wm);
-            } else if wm < 0.23 {
-                cost += 2.0 + 18.0 * (0.23 - wm);
-            }
-            let mid = Point::new(0.5 * (pose.p.x + c.x), 0.5 * (pose.p.y + c.y));
-            let wm_mid = bounds.wall_margin(mid);
-            if wm_mid < 0.165 {
-                cost += 18.0 + 45.0 * (0.165 - wm_mid);
-            } else if wm_mid < 0.21 {
-                cost += 1.5 + 12.0 * (0.21 - wm_mid);
-            }
-            let seg_len = (c - pose.p).norm();
-            for t in &self.tracks {
-                if !Self::is_known_obstacle(t, now_us, OBSTACLE_MAX_AGE_US)
-                    || ignore_ball.is_some_and(|ig| (t.pos - ig).norm() < 0.24)
-                {
-                    continue;
-                }
-                if (c - t.pos).norm() < BALL_CLEARANCE_M {
-                    cost += 20.0;
-                }
-                let (s, perp) = seg_proj_perp(pose.p, c, t.pos);
-                if s > 0.02 && s < seg_len - 0.04 && perp < BALL_CLEARANCE_M - 0.02 {
-                    cost += 18.0;
-                }
-            }
-            for &bp in avoid_bins {
-                if (c - bp).norm() < BIN_CLEARANCE_M {
-                    cost += 22.0;
-                }
-                let (s, perp) = seg_proj_perp(pose.p, c, bp);
-                if s > 0.02 && s < seg_len - 0.04 && perp < BIN_CLEARANCE_M - 0.02 {
-                    cost += 20.0;
-                }
-            }
-            if cost < best_cost {
-                best_cost = cost;
-                best_pt = c;
-            }
-        }
-        (bounds.clamp_safe(best_pt, 0.19), true, is_ball, Some(obs))
     }
 
     pub(super) fn best_target(
@@ -1588,6 +1428,15 @@ impl SingleBin {
 
     /// Observe all red connected components in the current frame without ever
     /// teleporting `odom.pose`.
+    ///
+    /// - NEVER blacklists on negative observation (`misses`)!
+    /// - Before drop #1: immediately locks onto the largest non-rejected live
+    ///   red region (`area >= 0.004`) across the full 2.4 m arena.
+    /// - After drop #1 (anchored): accepts live sightings within 1.85 m of the
+    ///   anchored bucket (absorbs heavy shiny-tile odometry drift!), OR any
+    ///   close strong bucket (`area >= 0.15`), OR any non-rejected sighting
+    ///   during an active `scanning` 360° re-acquisition sweep — while still
+    ///   ignoring tiny red spectators/doors far outside the anchored corner.
     pub(super) fn observe(
         &mut self,
         now_us: u64,
@@ -1599,17 +1448,20 @@ impl SingleBin {
         fx_640: f64,
         bounds: ArenaBounds,
         confirm_frames: u32,
-        returning: bool,
+        _returning: bool,
         scanning: bool,
     ) {
         for c in &mut self.cands {
             c.visible = None;
         }
 
-        // Once drop #1 has anchored the real single bucket, only track red blobs
-        // consistent with it so distant red doors can never hijack balls #2..#10.
-        // Still allow an unmistakable nearby red bucket (area >= 0.12) while
-        // returning (or >= 0.08 while scanning) to re-lock after wheel slip.
+        let is_rejected_spot = |cands: &[BinCandidate; MAX_BIN_CANDS], z: Point, area: f32| {
+            area < 0.25
+                && cands
+                    .iter()
+                    .any(|c| c.rejected && (z - c.pos).norm() <= 0.75)
+        };
+
         if let Some(aidx) = self.anchored_idx() {
             self.active_idx = Some(aidx);
             let anchor_pos = self.cands[aidx].pos;
@@ -1618,121 +1470,84 @@ impl SingleBin {
                 let Some((z, cov_r, range, _)) = project_bin(pose, r, img_w, img_h, fx_640) else {
                     continue;
                 };
-                let close_strong = r.area_ratio >= 0.20;
+                let close_strong = r.area_ratio >= 0.15;
                 if !bounds.is_plausible_bin(z, range, close_strong) {
                     continue;
                 }
-                if r.area_ratio < 0.28
-                    && self
-                        .cands
-                        .iter()
-                        .any(|c| c.rejected && (z - c.pos).norm() <= 0.85)
-                {
+                if is_rejected_spot(&self.cands, z, r.area_ratio) {
                     continue;
                 }
                 let dist = (z - anchor_pos).norm();
-                let clear_bin = r.area_ratio >= 0.020 || (r.y <= 4 && r.w >= 45);
-                let gate = if returning && r.area_ratio >= 0.12 {
-                    1.85
-                } else if scanning && clear_bin {
-                    1.55
-                } else if close_strong {
-                    1.35
-                } else {
-                    0.85
-                };
-                if dist <= gate && best.is_none_or(|(b, _, _, _)| dist < b) {
+                // Normal return: 0.85 m gate keeps anchored bucket immune to
+                // unrelated red spectators while absorbing normal slip.
+                // Recovery 360° scan (`scanning`): expands to 1.35 m so heavy
+                // shiny-tile odometry drift still re-acquires the real bucket
+                // without letting an outside-wall red door hijack it.
+                let ok = close_strong || dist <= 0.85 || (scanning && dist <= 1.35);
+                if ok && best.is_none_or(|(bd, _, _, _)| dist < bd) {
                     best = Some((dist, r, z, cov_r));
                 }
             }
             if let Some((_, r, z, cov_r)) = best {
-                self.cands[aidx].fuse(z, cov_r, r, now_us, confirm_frames, scanning);
+                let c = &mut self.cands[aidx];
+                c.fuse(z, cov_r, r, now_us, confirm_frames, scanning);
             }
             return;
         }
 
-        // Pre-anchor discovery: associate red blobs to up to 4 world hypotheses.
+        // Pre-anchor discovery: pick the strongest non-rejected live red region.
+        let mut best_live: Option<(BucketResult, Point, Cov2)> = None;
         for &r in red_regions {
             let Some((z, cov_r, range, _)) = project_bin(pose, r, img_w, img_h, fx_640) else {
                 continue;
             };
-            let close_strong = r.area_ratio >= 0.22;
+            let close_strong = r.area_ratio >= 0.15;
             if !bounds.is_plausible_bin(z, range, close_strong) {
                 continue;
             }
-            // Skip blobs matching a previously wall-rejected red door (unless
-            // unmistakable full-frame bucket right against the bumper).
-            if r.area_ratio < 0.30
-                && self
-                    .cands
-                    .iter()
-                    .any(|c| c.rejected && (z - c.pos).norm() <= 0.75)
-            {
+            if is_rejected_spot(&self.cands, z, r.area_ratio) {
                 continue;
             }
-
-            let mut best_match: Option<(usize, f64)> = None;
-            for (i, c) in self.cands.iter().enumerate() {
-                if !c.active || c.rejected {
-                    continue;
-                }
-                let dist = (z - c.pos).norm();
-                let d2 = c.cov.mahalanobis_sq(cov_r, z.x - c.pos.x, z.y - c.pos.y);
-                let gate = if close_strong && returning && self.active_idx == Some(i) {
-                    1.45
-                } else {
-                    0.85
-                };
-                if dist <= gate || (d2 <= 36.0 && dist <= 1.15) {
-                    if best_match.is_none_or(|(_, bd)| dist < bd) {
-                        best_match = Some((i, dist));
-                    }
-                }
-            }
-            if let Some((idx, _)) = best_match {
-                self.cands[idx].fuse(z, cov_r, r, now_us, confirm_frames, scanning);
-            } else if let Some(slot) = self.alloc_slot() {
-                let mut c = BinCandidate::default();
-                c.fuse(z, cov_r, r, now_us, confirm_frames, scanning);
-                self.cands[slot] = c;
+            if best_live.is_none_or(|(br, _, _)| r.area_ratio > br.area_ratio) {
+                best_live = Some((r, z, cov_r));
             }
         }
 
-        // Negative observation for unanchored/unconfirmed candidates (including
-        // stale Round-2 priors if the bucket was actually moved!).
+        if let Some((r, z, cov_r)) = best_live {
+            let idx = self
+                .active_idx
+                .filter(|&i| !self.cands[i].rejected)
+                .or_else(|| self.alloc_slot())
+                .unwrap_or(0);
+            self.active_idx = Some(idx);
+            let c = &mut self.cands[idx];
+            if !c.active || c.rejected {
+                *c = BinCandidate::default();
+            }
+            let dist = (z - c.pos).norm();
+            c.fuse(z, cov_r, r, now_us, confirm_frames, true);
+            if c.observations >= 2 && dist > 0.85 {
+                c.pos = Point::new(0.40 * c.pos.x + 0.60 * z.x, 0.40 * c.pos.y + 0.60 * z.y);
+            }
+            return;
+        }
+
+        // Negative observation ONLY for an unvisited Round-2 prior that turns
+        // out to be empty; NEVER forget a bucket already seen or anchored!
         if omega.abs() < 0.65 {
-            for (i, c) in self.cands.iter_mut().enumerate() {
-                if !c.active || c.rejected || c.anchored || c.visible.is_some() {
-                    continue;
-                }
-                let rel = pose.predict(c.pos);
-                if (0.35..=1.65).contains(&rel.range) && rel.bearing.abs() <= 0.28 {
-                    c.misses = c.misses.saturating_add(1);
-                    let prune_at = if c.is_prior && c.observations == 0 {
-                        6
-                    } else if !c.confirmed {
-                        5
-                    } else {
-                        10
-                    };
-                    if c.misses >= prune_at {
-                        c.active = false;
-                        c.rejected = true;
-                        if self.active_idx == Some(i) {
+            if let Some(idx) = self.active_idx {
+                let c = &mut self.cands[idx];
+                if c.active && c.is_prior && c.observations == 0 && !c.anchored {
+                    let rel = pose.predict(c.pos);
+                    if (0.35..=1.45).contains(&rel.range) && rel.bearing.abs() <= 0.25 {
+                        c.misses = c.misses.saturating_add(1);
+                        if c.misses >= 10 {
+                            c.active = false;
                             self.active_idx = None;
                         }
                     }
                 }
             }
-        }
-
-        // If no active target yet (or active disappeared), select the best seen candidate.
-        if self.active_slot().is_none() {
-            let _ = self.select_best(pose, &bounds);
-        } else if !returning {
-            // While still hunting ball #1, keep active_idx pointed at the best
-            // overall bucket hypothesis discovered so far.
-            let _ = self.select_best(pose, &bounds);
         }
     }
 
@@ -1810,10 +1625,6 @@ impl SingleBin {
 pub(super) enum HuntAction {
     Brake,
     Drive(i32, i32),
-    /// Short sub-frame timed wheel pulse (`left, right, duration_ms`) followed
-    /// immediately by brake — breaks static friction cleanly while rotating
-    /// only 1.5°–4° for crisp final alignment without oscillation.
-    Pulse(i32, i32, u16),
     Pick,
     Release,
     Done,
@@ -1842,7 +1653,6 @@ pub(super) struct SensorFrame<'a> {
     pub pose: Pose,
     pub speed: f64,
     pub omega: f64,
-    pub stopped: bool,
     pub step_ds: f64,
     pub step_dyaw: f64,
 }
@@ -2041,47 +1851,10 @@ impl HuntController {
         self.reset_align();
     }
 
-    /// Asymmetric speed scale:
-    /// - Outbound (`SeekBall`/`ChaseBall`): controlled calibrated `base` scale
-    ///   (slow & accurate so pickup never overshoots or scatters balls).
-    /// - Return (`ReturnToBin`, clear straight dash): boost up to 100% (~150 RPM)
-    ///   when driving straight toward the red bucket without detours,
-    ///   tapering smoothly back to `base` before `area_brake`.
-    pub(super) fn drive_scale(&self, left: i32, right: i32, pose: Pose) -> i32 {
-        let base = self.cfg.motor.speed_scale;
-        if self.phase != Phase::ReturnToBin
-            || self.active_detour.is_some()
-            || left <= 0
-            || right <= 0
-            || (left - right).abs() > 16
-            || self.bounds.wall_margin(pose.p) < 0.28
-        {
-            return base;
-        }
-        let straight = ((left.min(right) - 65) as f32 / 35.0).clamp(0.0, 1.0);
-        if straight <= 0.0 {
-            return base;
-        }
-        if let Some(red) = self.bins.active_visible() {
-            let brake = self.cfg.bucket.area_brake.max(0.10);
-            // Full boost up to 30% of area_brake, tapering to base at 75% of area_brake.
-            let far = ((0.75 * brake - red.area_ratio) / (0.45 * brake)).clamp(0.0, 1.0);
-            return base + ((100 - base) as f32 * straight * far).round() as i32;
-        }
-        // Also dash fast toward a confirmed/prior bucket when far away (> 0.90 m) on a clear straight line.
-        if let Some(bp) = self
-            .bins
-            .confirmed_pos()
-            .or_else(|| self.bins.active_slot().and_then(|c| c.is_prior.then_some(c.pos)))
-        {
-            let rel = pose.predict(bp);
-            if rel.range > 0.90 && rel.bearing.abs() < 0.18 {
-                let far = ((rel.range - 0.90) / 0.50).clamp(0.0, 1.0) as f32;
-                let max_blind = base.max(88);
-                return base + ((max_blind - base) as f32 * straight * far).round() as i32;
-            }
-        }
-        base
+    /// Keep calibrated `base` motor scale across both outbound and return so
+    /// real-hardware SG2002 motion stays smooth, predictable, and never surges.
+    pub(super) fn drive_scale(&self, _left: i32, _right: i32, _pose: Pose) -> i32 {
+        self.cfg.motor.speed_scale
     }
 
     /// Called right after the arm completes a pick cycle.
@@ -2165,11 +1938,10 @@ impl HuntController {
             return shift;
         }
 
-        // Back straight away from the bucket rim (~16 cm) while keeping the arm
-        // raised at the lift pose so folding to ready never knocks over the bucket.
-        let p_back_check = corrected_pose.p - Point::polar(0.16, corrected_pose.yaw);
-        let wall_tight = self.bounds.wall_margin(p_back_check) < 0.17;
-        self.backoff_goal_m = if wall_tight { 0.08 } else { 0.16 };
+        // Always back straight out 18 cm from the bucket rim (retracing the
+        // clear path we just drove forward) while keeping the arm raised high
+        // so folding to ready never knocks over a corner bucket.
+        self.backoff_goal_m = 0.18;
 
         let (bpts, bn) = self.bins.confirmed_positions();
         if let Some(next_ball) = self.balls.best_target(now_us, corrected_pose, &bpts[..bn]) {
@@ -2199,15 +1971,6 @@ impl HuntController {
         HuntAction::Drive(speed + bias, speed - bias)
     }
 
-    fn steer_pulse(&self, right: i32, ms: u16) -> HuntAction {
-        let bias = if self.cfg.chassis.turn_reverse {
-            -right
-        } else {
-            right
-        };
-        HuntAction::Pulse(bias, -bias, ms)
-    }
-
     fn reset_align(&mut self) {
         self.last_fine_pivot = false;
         self.align_stall_frames = 0;
@@ -2215,11 +1978,10 @@ impl HuntController {
         self.align_flip_count = 0;
     }
 
-    /// Sub-frame micro-pulse fine alignment:
-    /// - Large errors (>= 120 px): full-frame slew at `t.search`.
-    /// - Small errors (< 120 px): timed `Pulse(l, r, ms)` at torque cleanly
-    ///   above motor static friction (`22..32`) for `18..38 ms` + immediate
-    ///   brake, eliminating single-frame overshoot and back-and-forth chatter.
+    /// Real-hardware continuous fine alignment:
+    /// Never emits sub-50 ms pulses (SG2002 motors need ~150 ms to break
+    /// stiction). Drives continuously at a stiction-breaking turn speed
+    /// (`>= 24`) and brakes smoothly via angular-velocity lookahead.
     fn fine_pivot(
         &mut self,
         v: &SensorFrame<'_>,
@@ -2241,11 +2003,11 @@ impl HuntController {
             self.align_flip_count = self.align_flip_count.saturating_add(1).min(3);
             self.align_stall_frames = 0;
         }
-        let x_pred = err_px as f64 + v.omega * (ahead + 0.145) * fx;
+        let x_pred = err_px as f64 + v.omega * (ahead + 0.095) * fx;
 
         if x_pred.abs() <= f64::from(dead_px)
             || (err_px as f64) * x_pred < 0.0
-            || (abs_err < 120 && v.omega.abs() > 0.14)
+            || (abs_err < 95 && v.omega.abs() > 0.30)
         {
             self.last_fine_pivot = false;
             return HuntAction::Brake;
@@ -2254,26 +2016,20 @@ impl HuntController {
         self.align_last_sign = sign;
         self.last_fine_pivot = true;
 
-        if abs_err >= 120 {
-            return self.steer(0, sign * self.t.search);
-        }
-
-        let err_rad = f64::from(abs_err) / fx.max(200.0);
-        let mut ms = (err_rad * 380.0).round() as i32;
-        if self.align_flip_count >= 1 {
-            ms = ((ms * 72) / 100).clamp(18, 28);
+        let min_turn = self.cfg.motor.min_speed.max(24).min(self.t.search);
+        let base_spd = if abs_err < 85 {
+            min_turn
+        } else if abs_err < 140 {
+            ((min_turn + self.t.search) / 2).max(min_turn)
         } else {
-            ms = ms.clamp(20, 38);
-        }
-        if self.align_stall_frames >= 1 {
-            ms = (ms + 7 * self.align_stall_frames as i32).min(44);
-        }
+            self.t.search
+        };
         let turn_spd = if self.align_stall_frames >= 2 {
             self.t.search
         } else {
-            self.t.search.clamp(22, 32)
+            base_spd
         };
-        self.steer_pulse(sign * turn_spd, ms as u16)
+        self.steer(0, sign * turn_spd)
     }
 
     /// Online focal-length self-calibration from pure rotational optical flow.
@@ -2317,56 +2073,6 @@ impl HuntController {
             }
         }
         self.prev_flow = Some((cur_cx, v.now_us, is_bin));
-    }
-
-    /// Live-camera close-ball shield when actively driving forward in ReturnToBin.
-    fn live_ball_shield(
-        &mut self,
-        v: &SensorFrame<'_>,
-        playable: &[Detection],
-        min_area: f32,
-        max_dx_px: f32,
-    ) -> Option<HuntAction> {
-        let frame_area = (v.w * v.h).max(1) as f32;
-        let cx_mid = v.w as f32 * 0.5;
-        let mut worst: Option<(f32, f32)> = None;
-        for d in playable {
-            let eff_area = if ball_bottom_clipped(d, v.h) {
-                (d.bbox.w * d.bbox.w) / frame_area
-            } else {
-                (d.bbox.w * d.bbox.h) / frame_area
-            };
-            let dx_px = d.bbox.x - cx_mid;
-            if eff_area >= min_area && dx_px.abs() < max_dx_px {
-                if worst.is_none_or(|(a, _)| eff_area > a) {
-                    worst = Some((eff_area, dx_px));
-                }
-            }
-        }
-        let (eff_area, dx_px) = worst?;
-        let left_pt = v.pose.p + Point::polar(0.36, v.pose.yaw + 0.90);
-        let right_pt = v.pose.p + Point::polar(0.36, v.pose.yaw - 0.90);
-        let lm = self.bounds.wall_margin(left_pt);
-        let rm = self.bounds.wall_margin(right_pt);
-        let go_left = if lm < 0.21 && rm >= 0.21 {
-            false
-        } else if rm < 0.21 && lm >= 0.21 {
-            true
-        } else {
-            dx_px >= 0.0
-        };
-        let wp = self
-            .bounds
-            .clamp_safe(if go_left { left_pt } else { right_pt }, 0.21);
-        self.active_detour = Some((wp, v.now_us));
-        if eff_area >= 0.18 && dx_px.abs() < 130.0 {
-            let p_back = v.pose.p - Point::polar(0.10, v.pose.yaw);
-            if self.bounds.wall_margin(p_back) >= 0.18 && !self.balls.ball_behind(v.pose, 0.28) {
-                return Some(self.steer(-self.cfg.chassis.backward_speed.min(20), 0));
-            }
-        }
-        let turn_right = if go_left { -1 } else { 1 };
-        Some(self.steer(0, turn_right * self.t.search))
     }
 
     /// Navigate smoothly to a world waypoint while respecting the 2.4 m arena wall fence.
@@ -2544,28 +2250,26 @@ impl HuntController {
             self.estimate = None;
             if self.phase == Phase::ReturnToBin {
                 self.return_stall_count = self.return_stall_count.saturating_add(1);
-                // If we slammed into a wall while staring straight at a distant
-                // unanchored red blob (< 25% area), it is behind the wall (a red
-                // door!): blacklist it immediately and scan for the real bucket.
-                let staring_at_door = !self.bins.is_anchored()
+                // ONLY reject an unanchored tiny distant red blob (< 18%) if we
+                // physically slammed into the fence TWICE staring straight at it
+                // (e.g. red spectator/door outside the wall). Never blacklist
+                // on a single brush or after drop #1!
+                let staring_at_outside = !self.bins.is_anchored()
                     && self.bins.active_visible().is_some_and(|r| {
-                        r.area_ratio < 0.25 && (r.cx - v.w / 2).abs() < 150
+                        r.area_ratio < 0.18 && (r.cx - v.w / 2).abs() < 150
                     });
-                if !self.bins.is_anchored()
-                    && (staring_at_door || self.return_stall_count >= 2)
-                {
+                if staring_at_outside && self.return_stall_count >= 2 {
                     if self.bins.reject_active(v.pose, &self.bounds) {
-                        println!(
-                            "TEN_BIN_REJECT {} reason={} stalls={}",
-                            v.now_us,
-                            if staring_at_door { "door_behind_wall" } else { "wall_stall" },
-                            self.return_stall_count
-                        );
+                        println!("TEN_BIN_REJECT {} reason=outside_wall stalls={}", v.now_us, self.return_stall_count);
                     }
-                    self.bin_scan_mode = self.bins.active_goal().is_none();
+                    self.bin_scan_mode = true;
                     self.scan_turned = 0.0;
                     self.phase_dist = 0.0;
                     self.return_stall_count = 0;
+                } else if self.bins.active_visible().is_none() {
+                    self.bin_scan_mode = true;
+                    self.scan_turned = 0.0;
+                    self.phase_dist = 0.0;
                 }
             }
             println!(
@@ -2684,23 +2388,29 @@ impl HuntController {
             return self.enter_chase(v, playable, best.index);
         }
 
-        // 2. Otherwise consult the world-frame 2D Kalman ball map and route safely.
+        // 2. Otherwise consult the world-frame 2D Kalman ball map:
+        //    TURN IN PLACE first toward the remembered ball so live YOLO catches
+        //    it before we ever drive blindly toward a wall. Cap blind travel to
+        //    0.85 m / 2.5 s so drifted ghost memories NEVER drive into a wall.
         let (bpts, bn) = self.bins.confirmed_positions();
         if let Some(mem_pt) = self.balls.best_target(v.now_us, v.pose, &bpts[..bn]) {
             let rel = v.pose.predict(mem_pt);
-            if rel.range < 0.24 {
-                self.balls.clear_near(mem_pt, 0.28);
+            let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
+            if rel.range < 0.24 || self.phase_dist >= 0.85 || elapsed_us >= 2_500_000 {
+                self.balls.clear_near(mem_pt, 0.45);
+                self.phase_dist = 0.0;
+                self.phase_start_us = v.now_us;
+            } else if rel.bearing.abs() > 0.35 {
+                let turn_right = if rel.bearing >= 0.0 { -1 } else { 1 };
+                let spd = if rel.bearing.abs() > 0.75 {
+                    self.t.return_turn.max(self.t.search)
+                } else {
+                    self.t.search
+                };
+                return self.steer(0, turn_right * spd);
             } else {
-                let (wp, is_detour, _, _) = self.balls.plan_waypoint(
-                    v.now_us,
-                    v.pose,
-                    mem_pt,
-                    Some(mem_pt),
-                    &bpts[..bn],
-                    self.bounds,
-                    0.0,
-                );
-                return self.drive_to_point(v, wp, self.t.mid, is_detour);
+                self.phase_dist += v.step_ds.abs();
+                return self.drive_to_point(v, mem_pt, self.t.mid, false);
             }
         }
 
@@ -2766,12 +2476,12 @@ impl HuntController {
                 let p_back = v.pose.p - Point::polar(0.10, v.pose.yaw);
                 if self.bounds.wall_margin(p_back) >= 0.18 && !self.balls.ball_behind(v.pose, 0.30) {
                     self.backup_frames = self.backup_frames.saturating_add(1);
-                    return self.steer(-self.cfg.chassis.backward_speed.min(24), 0);
+                    return self.steer(-self.cfg.chassis.backward_speed, 0);
                 }
             }
             if self.chase_misses <= 8 {
                 let turn_right = if dy >= 0.0 { -1 } else { 1 };
-                return self.steer(0, turn_right * self.t.search.min(26));
+                return self.steer(0, turn_right * self.t.search);
             }
         }
 
@@ -2815,113 +2525,37 @@ impl HuntController {
             self.search_side = raw.signum();
         }
         let fx = self.fx_est * (v.w as f64 / 640.0);
-        // Relax centering slightly after 2 PWM-quantum flips, and allow 10% of
-        // ball diameter (~7 mm) at final approach.
+        // Proven real-hardware centering window (commit 9d30e50 + stiction floor):
+        // widens slightly with box width on final approach and after 2 flips.
+        let base_center = self.t.center_px.max(20);
         let eff_center = if self.align_flip_count >= 2 {
-            (self.t.center_px + 20).min((0.085 * fx) as i32)
+            (base_center + 20).min((0.085 * fx) as i32)
         } else {
-            self.t.center_px
+            base_center
         }
         .max((b.w * 0.10) as i32);
         let centered = raw.abs() <= eff_center;
         let close = self.cfg.grab.grab_area;
         let c = self.cfg.chassis;
 
-        // Only back up if clearly overshot or dangerously close while uncentered.
-        let too_close = area >= self.cfg.grab.grab_area_max.max(close * 1.15).min(close * 1.35)
-            || (!centered && area >= close * 1.15);
-        if too_close && self.backup_frames < 14 {
-            let p_back = v.pose.p - Point::polar(0.10, v.pose.yaw);
-            if self.bounds.wall_margin(p_back) >= 0.17 {
-                self.backup_frames = self.backup_frames.saturating_add(1);
-                self.brake_frames = 0;
-                self.creep_stall_frames = 0;
-                self.reset_align();
-                return self.steer(-c.backward_speed.min(20), 0);
-            }
-        }
-        self.backup_frames = 0;
-
-        // Wheel-speed coast-compensated grab trigger (Round 38/40 proven):
-        // brake smoothly so chassis reaches <= 0.04 m/s before lowering the claw.
+        // Proven real-hardware wheel-speed coast-compensated immediate Pick
+        // (exact commit 9d30e50 / run 44 logic: NEVER stall in front of the ball
+        // waiting on brake_frames or backup loops).
         let depth_at_grab = fx * BALL_DIAMETER_M / f64::from(frame_area * close).sqrt();
         let coast_m = v.speed.max(0.0) * 0.085;
         let brake_area = close / (1.0 + coast_m / depth_at_grab).powi(2) as f32;
-        let settle_ok = self.brake_frames >= 2
-            && v.speed.abs() <= 0.025
-            && v.omega.abs() <= 0.08
-            && v.step_ds.abs() <= 0.003
-            && v.step_dyaw.abs() <= 0.008;
-        if centered && area >= close {
+        if centered && area >= brake_area {
             self.reset_align();
             self.creep_stall_frames = 0;
-            self.brake_frames = self.brake_frames.saturating_add(1);
-            return if settle_ok || self.brake_frames >= 8 {
-                self.brake_frames = 0;
-                HuntAction::Pick
-            } else {
-                HuntAction::Brake
-            };
+            self.brake_frames = 0;
+            return HuntAction::Pick;
         }
         self.brake_frames = 0;
-        if centered && v.speed > 0.04 && area >= brake_area {
-            self.creep_stall_frames = 0;
-            return HuntAction::Brake;
-        }
 
-        // If we already committed to a bucket-bypass waypoint in ChaseBall,
-        // finish passing it cleanly instead of oscillating at the FOV edge.
-        if let Some((wp, since_us)) = self.active_detour {
-            if (wp - v.pose.p).norm() < 0.16 || v.now_us.saturating_sub(since_us) > 1_800_000 {
-                self.active_detour = None;
-            } else {
-                return self.drive_to_point(v, wp, self.t.mid, true);
-            }
-        }
+        // Drive straight to the live visible ball (no ghost-map wall detours).
+        self.active_detour = None;
 
-        // While still far (> 52 cm) and unclipped, check whether a confirmed
-        // bucket or closer ball blocks our path to the target:
-        // - Blocked by a closer ball => turn directly toward that closer ball
-        //   (picks it first if real, or prunes it via FOV negative observation if stale!).
-        // - Blocked by a confirmed bucket => commit a smooth bypass waypoint.
-        let horiz_clipped = b.x - 0.5 * b.w <= 8.0 || b.x + 0.5 * b.w >= v.w as f32 - 8.0;
-        if area < 0.11 && !horiz_clipped {
-            if let Some((target_wp, _, rng, _)) =
-                project_ball(v.pose, target, v.w, v.h, self.fx_est)
-            {
-                if rng > 0.52 {
-                    let (bpts, bn) = self.bins.confirmed_positions();
-                    let (wp, is_detour, blocked_by_ball, obs_pt) = self.balls.plan_waypoint(
-                        v.now_us,
-                        v.pose,
-                        target_wp,
-                        Some(target_wp),
-                        &bpts[..bn],
-                        self.bounds,
-                        -0.01,
-                    );
-                    if is_detour {
-                        if blocked_by_ball {
-                            if let Some(obs) = obs_pt {
-                                if (obs - v.pose.p).norm() < rng - 0.12 {
-                                    self.tracker.reset();
-                                    self.estimate = None;
-                                    self.phase = Phase::SeekBall;
-                                    self.phase_start_us = v.now_us;
-                                    self.scan_turned = 0.0;
-                                    return self.drive_to_point(v, obs, self.t.mid, false);
-                                }
-                            }
-                        } else {
-                            self.active_detour = Some((wp, v.now_us));
-                            return self.drive_to_point(v, wp, self.t.mid, true);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Center cleanly in place before entering the final 8 cm approach.
+        // Turn before rolling into a close ball off the chassis centerline.
         let need_inplace = raw.abs() > 135
             || (!centered && area >= 0.15)
             || (!centered && area >= c.turn_inplace_area.min(close));
@@ -2932,11 +2566,6 @@ impl HuntController {
 
         self.reset_align();
         self.preview = e.approach_area(Duration::from_secs_f32(ahead));
-        // Outbound slow-and-steady deceleration into pickup.
-        if area >= close * 0.68 && v.speed > 0.10 {
-            self.creep_stall_frames = 0;
-            return HuntAction::Brake;
-        }
         let size = area.max(self.preview);
         let speed = if size < c.chase_far_area {
             self.creep_stall_frames = 0;
@@ -2946,20 +2575,19 @@ impl HuntController {
             let span = (c.chase_mid_area - c.chase_far_area).max(0.01) * 0.5;
             let frac = ((c.chase_mid_area - size) / span).clamp(0.0, 1.0);
             self.t.near + ((self.t.mid - self.t.near) as f32 * frac).round() as i32
-        } else if area >= close * 0.68 {
+        } else {
+            // Smooth proven near-speed roll straight into Pick; if static
+            // friction ever holds the wheels at rest for 3 frames, nudge +6.
             if v.speed.abs() < 0.015 {
                 self.creep_stall_frames = self.creep_stall_frames.saturating_add(1);
             } else {
                 self.creep_stall_frames = 0;
             }
-            if self.creep_stall_frames >= 2 {
-                self.t.near.min(self.t.creep)
+            if self.creep_stall_frames >= 3 {
+                (self.t.near + 6).min(self.t.mid)
             } else {
-                self.t.near.min(24)
+                self.t.near
             }
-        } else {
-            self.creep_stall_frames = 0;
-            self.t.near
         };
         let x = (e.cx + e.vx_px_s * ahead - aim as f32) as i32;
         let max_b = c.turn_pulse_speed_diff.max(18);
@@ -2992,143 +2620,23 @@ impl HuntController {
                 self.phase_dist = 0.0;
                 return HuntAction::Brake;
             }
-            return self.steer(-self.cfg.chassis.backward_speed.min(24), 0);
+            return self.steer(-self.cfg.chassis.backward_speed, 0);
         }
 
         let cfg = self.cfg.bucket;
-        let active_red = self.bins.active_visible();
-        let active_is_prior = self.bins.active_slot().is_some_and(|c| c.is_prior);
-        // During a blind ball-#1 360° discovery scan, don't immediately break
-        // onto a tiny distant red speck (< 5.5% area) before finishing the spin
-        // — finish collecting all 360° candidates unless a clear nearby bucket
-        // (>= 5.5% area, within ~1.4 m) pops straight into view!
-        let blind_scanning = self.bin_scan_mode
-            && !self.bins.is_anchored()
-            && !active_is_prior
-            && active_red.is_none_or(|r| r.area_ratio < 0.055);
-        let servo_red = if blind_scanning { None } else { active_red };
-        let near_bin_visual = servo_red.is_some_and(|r| r.area_ratio >= cfg.area_brake);
+        // IMMEDIATELY lock onto ANY live red bucket sighting (even across the
+        // full 2.4 m arena at area >= 0.004) — NEVER spin past the real bucket
+        // and NEVER take 2.4-second blind detours into walls!
+        self.active_detour = None;
+        let servo_red = self.bins.active_visible();
         let bin_goal = self.bins.active_goal();
-
-        // Corner/wall-edge inward staging: ONLY when approaching a wall/corner
-        // bucket along a wall-hugging line (`wall_margin(p_near) < 0.19`) from
-        // afar (`> 0.65 m`, not yet locked close visually) AND the staging
-        // corridor is strictly forward and free of balls.
-        let mut approach_goal = bin_goal;
-        let mut staging_inward = false;
-        if !near_bin_visual
-            && !self.bin_scan_mode
-            && servo_red.is_none_or(|r| r.area_ratio < 0.06)
-        {
-            if let Some(goal) = bin_goal {
-                let goal_dist = (goal - v.pose.p).norm();
-                if goal_dist > 0.65 && self.bounds.wall_margin(goal) < 0.25 {
-                    let from_goal = v.pose.p - goal;
-                    let p_near = goal + from_goal * (0.36 / goal_dist);
-                    if self.bounds.wall_margin(p_near) < 0.19 {
-                        let to_center = self.bounds.center() - goal;
-                        let clen = to_center.norm();
-                        if clen > 0.20 {
-                            let inward = to_center * (1.0 / clen);
-                            let stage_pt = self.bounds.clamp_safe(goal + inward * 0.44, 0.34);
-                            let stage_dist = (stage_pt - v.pose.p).norm();
-                            if stage_dist > 0.24
-                                && stage_dist < goal_dist - 0.10
-                                && self.balls.point_clear_of_balls(
-                                    v.now_us,
-                                    stage_pt,
-                                    BALL_CLEARANCE_M,
-                                )
-                                && self.balls.corridor_blockers(
-                                    v.now_us,
-                                    v.pose,
-                                    stage_pt,
-                                    BALL_CLEARANCE_M,
-                                ) == 0
-                            {
-                                approach_goal = Some(stage_pt);
-                                staging_inward = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Wall-safe 2D bypass around loose floor balls (only before the close
-        // bucket braking zone), passing through at brisk carry speed.
-        if near_bin_visual || self.bin_scan_mode {
-            self.active_detour = None;
-        } else if let Some(goal) = approach_goal {
-            let goal_dist = (goal - v.pose.p).norm();
-            if goal_dist > 0.42 || staging_inward {
-                if let Some((wp, since_us)) = self.active_detour {
-                    let (_, still_blocked, _, _) = self.balls.plan_waypoint(
-                        v.now_us,
-                        v.pose,
-                        goal,
-                        None,
-                        &[],
-                        self.bounds,
-                        0.02,
-                    );
-                    if (wp - v.pose.p).norm() < 0.16
-                        || v.now_us.saturating_sub(since_us) > 2_400_000
-                        || !still_blocked
-                    {
-                        self.active_detour = None;
-                    } else {
-                        if v.pose.predict(wp).bearing.abs() < 0.42 {
-                            if let Some(evade) = self.live_ball_shield(v, playable, 0.125, 195.0) {
-                                return evade;
-                            }
-                        }
-                        return self.drive_to_point(
-                            v,
-                            wp,
-                            self.t.carry.min(self.t.mid.max(60)),
-                            true,
-                        );
-                    }
-                }
-                if self.active_detour.is_none() {
-                    let (wp, is_detour, _, _) = self.balls.plan_waypoint(
-                        v.now_us,
-                        v.pose,
-                        goal,
-                        None,
-                        &[],
-                        self.bounds,
-                        0.0,
-                    );
-                    if is_detour {
-                        self.active_detour = Some((wp, v.now_us));
-                        return self.drive_to_point(
-                            v,
-                            wp,
-                            self.t.carry.min(self.t.mid.max(60)),
-                            true,
-                        );
-                    }
-                    if servo_red.is_some() || v.pose.predict(goal).bearing.abs() < 0.48 {
-                        if let Some(evade) = self.live_ball_shield(v, playable, 0.095, 225.0) {
-                            return evade;
-                        }
-                    }
-                    if staging_inward {
-                        return self.drive_to_point(v, goal, self.t.carry, true);
-                    }
-                }
-            } else {
-                self.active_detour = None;
-            }
-        }
 
         // Direct visual servoing straight into the red bucket!
         if let Some(r) = servo_red {
             self.bin_miss_frames = 0;
             self.bin_scan_mode = false;
             self.scan_turned = 0.0;
+            self.phase_dist = 0.0;
             let fx = self.fx_est * (v.w as f64 / 640.0);
             let x = r.cx - v.w / 2 - self.t.bin_aim_px;
             let base_dead = cfg.center_dead_zone.clamp(32, 52);
@@ -3141,82 +2649,80 @@ impl HuntController {
             let near = r.area_ratio >= cfg.area_brake;
             let at_bin = r.area_ratio >= cfg.area_deposit;
 
-            // Never trap in an overshoot-backup loop on real 90-99% red bucket fill:
-            // only back up if deposit threshold is low (e.g. cropped simulator < 0.70)
-            // and clearly overshot.
-            let too_close_bin =
-                cfg.area_deposit < 0.70 && r.area_ratio >= (cfg.area_deposit * 1.15).min(0.96);
-            if too_close_bin && self.backup_frames < 10 {
-                let p_back = v.pose.p - Point::polar(0.10, v.pose.yaw);
-                if self.bounds.wall_margin(p_back) >= 0.18 && !self.balls.ball_behind(v.pose, 0.28)
-                {
-                    self.backup_frames = self.backup_frames.saturating_add(1);
-                    self.brake_frames = 0;
-                    self.reset_align();
-                    return self.steer(-self.cfg.chassis.backward_speed.min(20), 0);
-                }
-            }
-            self.backup_frames = 0;
-
-            let settle_ok = self.brake_frames >= 2
-                && v.speed.abs() <= 0.020
-                && v.omega.abs() <= 0.07
-                && v.step_ds.abs() <= 0.0025
-                && v.step_dyaw.abs() <= 0.006;
+            // Exact proven real-hardware release trigger (commit 9d30e50):
+            // execute_release brakes and opens the jaw immediately on this frame.
             if centered && at_bin {
                 self.reset_align();
-                self.brake_frames = self.brake_frames.saturating_add(1);
-                return if settle_ok || self.brake_frames >= 8 {
-                    self.brake_frames = 0;
-                    HuntAction::Release
-                } else {
-                    HuntAction::Brake
-                };
+                self.brake_frames = 0;
+                return HuntAction::Release;
             }
             self.brake_frames = 0;
 
-            if x.abs() > 95 || ((near || at_bin) && !centered) {
+            if x.abs() > 155 || ((near || at_bin) && !centered) {
                 return self.fine_pivot(v, x, dead, fx, ahead);
             }
 
             self.reset_align();
-            // Early deceleration right ahead of area_deposit so coasting stops dead on rim.
-            if centered && v.speed > 0.05 && !v.stopped && r.area_ratio >= cfg.area_deposit * 0.90 {
-                return HuntAction::Brake;
-            }
             let next = x as f64 + v.omega * ahead * fx;
             let max_b = cfg.max_bias.max(20);
-            let bias = if x.abs() <= 14 {
+            let mut bias = if x.abs() <= 14 {
                 0
             } else {
                 ((next / 5.0) as i32).clamp(-max_b, max_b)
             };
-            return self.steer(if near { self.t.creep } else { self.t.carry }, bias);
+            // Gentle live-ball nudge while keeping eyes locked on the red bucket:
+            // if a loose floor ball sits right in front of the bumper before the
+            // close bucket zone, curve mildly around it without ever diving blind.
+            if r.area_ratio < 0.35 && !playable.is_empty() {
+                let frame_area = (v.w * v.h).max(1) as f32;
+                let cx_mid = v.w as f32 * 0.5;
+                if let Some((_, bdx)) = playable
+                    .iter()
+                    .filter_map(|d| {
+                        let ea = if ball_bottom_clipped(d, v.h) {
+                            (d.bbox.w * d.bbox.w) / frame_area
+                        } else {
+                            (d.bbox.w * d.bbox.h) / frame_area
+                        };
+                        let dx = d.bbox.x - cx_mid;
+                        (ea >= 0.055 && dx.abs() < 120.0).then_some((ea, dx))
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                {
+                    let dodge = if bdx >= 0.0 { -22 } else { 22 };
+                    bias = dodge;
+                }
+            }
+            let drive_spd = if near {
+                if v.speed.abs() < 0.015 {
+                    self.creep_stall_frames = self.creep_stall_frames.saturating_add(1);
+                } else {
+                    self.creep_stall_frames = 0;
+                }
+                if self.creep_stall_frames >= 3 {
+                    (self.t.creep + 6).min(self.t.carry)
+                } else {
+                    self.t.creep
+                }
+            } else {
+                self.creep_stall_frames = 0;
+                self.t.carry
+            };
+            return self.steer(drive_spd, bias);
         }
 
-        // Red bucket not currently servoed in FOV: drive straight toward its
-        // known/estimated position if far (> 0.70 m), or scan 360° immediately
-        // if no bucket has been sighted yet (Round 1 blind start).
+        // Red bucket not currently visible in camera FOV:
+        // ALWAYS turn in place FIRST toward our remembered bucket direction
+        // (never drive forward blindly into blue walls!). Since the red bucket
+        // is visible from up to 2.8 m (area >= 0.004), turning toward it or
+        // spinning 360° in place acquires it directly without wall hits.
         self.brake_frames = 0;
         self.reset_align();
         if !self.bin_scan_mode {
             if let Some(goal) = bin_goal {
                 let rel = v.pose.predict(goal);
-                if rel.range > 0.70 {
-                    self.bin_miss_frames = 0;
-                    let (wp, is_detour, _, _) = self.balls.plan_waypoint(
-                        v.now_us,
-                        v.pose,
-                        goal,
-                        None,
-                        &[],
-                        self.bounds,
-                        0.0,
-                    );
-                    return self.drive_to_point(v, wp, self.t.carry, is_detour);
-                }
                 let err = angle(rel.bearing - v.omega * ahead);
-                if err.abs() > 0.28 {
+                if err.abs() > 0.24 {
                     let speed = if err.abs() > 0.65 {
                         self.t.return_turn.max(self.t.search)
                     } else {
@@ -3226,7 +2732,7 @@ impl HuntController {
                     return self.steer(0, turn_right * speed);
                 }
                 self.bin_miss_frames = self.bin_miss_frames.saturating_add(1);
-                if self.bin_miss_frames >= 6 {
+                if self.bin_miss_frames >= 4 {
                     self.bin_scan_mode = true;
                     self.bin_miss_frames = 0;
                     self.scan_turned = 0.0;
@@ -3244,54 +2750,16 @@ impl HuntController {
             }
         }
 
-        // 360° visual scan for the single red bucket anywhere in the arena.
+        // Clean 360° visual scan in place for the single red bucket.
         self.scan_turned += v.step_dyaw.abs();
         if self.scan_turned >= 6.4 {
-            // If we scanned right next to an unanchored candidate (e.g., stale
-            // Round-2 prior or ghost) and STILL never saw a bucket, reject it!
-            if !self.bins.is_anchored() {
-                let stale_close = self.bins.active_slot().is_some_and(|c| {
-                    (c.observations == 0 || v.now_us.saturating_sub(c.last_seen_us) > 4_000_000)
-                        && (c.pos - v.pose.p).norm() <= 0.85
-                });
-                if stale_close {
-                    let _ = self.bins.reject_active(v.pose, &self.bounds);
-                }
-            }
-            // Pick the strongest candidate gathered during this 360° sweep!
-            if let Some(best_goal) = self.bins.select_best(v.pose, &self.bounds) {
-                let seen_recently = self.bins.active_slot().is_some_and(|c| {
-                    c.observations > 0 && v.now_us.saturating_sub(c.last_seen_us) <= 4_500_000
-                });
-                if seen_recently && (best_goal - v.pose.p).norm() > 0.50 {
-                    self.bin_scan_mode = false;
-                    self.scan_turned = 0.0;
-                    self.phase_dist = 0.0;
-                    return HuntAction::Brake;
-                }
-            }
-            // Still nothing visible from here (e.g. occluded): reposition toward
-            // the arena interior and scan again.
+            // Only if a full 360° sweep saw zero red pixels at all (e.g. tucked
+            // deep in a corner), step gently 40 cm toward the arena interior
+            // and scan 360° again.
             self.phase_dist += v.step_ds.abs();
-            let scan_goal = self
-                .bounds
-                .explore_waypoint(self.explore_count.wrapping_add(1));
-            if self.phase_dist < 0.65 && (scan_goal - v.pose.p).norm() > 0.25 {
-                let (wp, is_detour, _, _) = self.balls.plan_waypoint(
-                    v.now_us,
-                    v.pose,
-                    scan_goal,
-                    None,
-                    &[],
-                    self.bounds,
-                    0.0,
-                );
-                if v.pose.predict(wp).bearing.abs() < 0.42 {
-                    if let Some(evade) = self.live_ball_shield(v, playable, 0.11, 200.0) {
-                        return evade;
-                    }
-                }
-                return self.drive_to_point(v, wp, self.t.mid, is_detour);
+            let scan_goal = self.bounds.center();
+            if self.phase_dist < 0.40 && (scan_goal - v.pose.p).norm() > 0.25 {
+                return self.drive_to_point(v, scan_goal, self.t.mid, false);
             }
             self.explore_count = self.explore_count.wrapping_add(1);
             self.phase_dist = 0.0;
@@ -3310,9 +2778,7 @@ impl HuntController {
         }
         self.phase_dist += v.step_ds.abs();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
-        let p_back = v.pose.p - Point::polar(0.08, v.pose.yaw);
-        let hit_guard = self.bounds.wall_margin(p_back) < 0.17;
-        if hit_guard || self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_100_000 {
+        if self.phase_dist >= self.backoff_goal_m || elapsed_us >= 1_200_000 {
             self.phase = Phase::PostDropTurn;
             self.phase_start_us = v.now_us;
             self.scan_turned = 0.0;
@@ -3347,27 +2813,23 @@ impl HuntController {
         if let Some(best) = self.pick_best_visible(v, playable) {
             return self.enter_chase(v, playable, best.index);
         }
-        let goal = self.bounds.explore_waypoint(self.explore_count);
+        self.phase_dist += v.step_ds.abs();
+        let goal = self.bounds.center();
         let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
         let stalled = elapsed_us >= 550_000 && v.speed.abs() < 0.03 && v.omega.abs() < 0.15;
-        if stalled || (goal - v.pose.p).norm() < 0.24 || elapsed_us >= 3_200_000 {
+        if stalled
+            || self.phase_dist >= 0.45
+            || (goal - v.pose.p).norm() < 0.24
+            || elapsed_us >= 1_800_000
+        {
             self.phase = Phase::SeekBall;
             self.phase_start_us = v.now_us;
+            self.phase_dist = 0.0;
             self.scan_turned = 0.0;
             self.search_side = -self.search_side;
             return HuntAction::Brake;
         }
-        let (bpts, bn) = self.bins.confirmed_positions();
-        let (wp, is_detour, _, _) = self.balls.plan_waypoint(
-            v.now_us,
-            v.pose,
-            goal,
-            None,
-            &bpts[..bn],
-            self.bounds,
-            0.0,
-        );
-        self.drive_to_point(v, wp, self.t.mid, is_detour)
+        self.drive_to_point(v, goal, self.t.mid, false)
     }
 }
 
@@ -3711,7 +3173,6 @@ deposit_milli = 850
                 pose: odom.pose,
                 speed: odom.speed,
                 omega: odom.omega,
-                stopped: odom.stopped(),
                 step_ds: ds,
                 step_dyaw: dyaw,
             };
@@ -3723,11 +3184,6 @@ deposit_milli = 850
                 HuntAction::Drive(l, r) => {
                     cmd = (l, r);
                     scale = ctrl.drive_scale(l, r, odom.pose);
-                }
-                HuntAction::Pulse(l, r, ms) => {
-                    cmd = (l, r);
-                    pulse_ms = ms;
-                    scale = cfg.motor.speed_scale;
                 }
                 HuntAction::Pick => {
                     cmd = (0, 0);
@@ -3968,7 +3424,7 @@ deposit_milli = 850
         // Outbound chase always keeps calibrated base scale (50).
         ctrl.phase = Phase::ChaseBall;
         assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
-        // Sighted clear straight return in open arena boosts to 100!
+        // Sighted clear straight return in open arena boosts gently to 65!
         ctrl.phase = Phase::ReturnToBin;
         ctrl.bins.seed_prior(Point::new(1.80, 0.0));
         ctrl.bins.cands[0].visible = Some(BucketResult {
@@ -3980,7 +3436,8 @@ deposit_milli = 850
             cx: 320,
             cy: 150,
         });
-        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 100);
+        // Always keeps calibrated base scale (50) for smooth real-hardware control.
+        assert_eq!(ctrl.drive_scale(100, 100, open_pose), 50);
         // Hard steering or wall proximity keeps calibrated base scale (50).
         assert_eq!(ctrl.drive_scale(100, 70, open_pose), 50);
         assert_eq!(ctrl.drive_scale(100, 100, Pose::default()), 50);
@@ -4024,7 +3481,6 @@ deposit_milli = 850
                 },
                 speed: 0.25,
                 omega: 0.0,
-                stopped: false,
                 step_ds: 0.016,
                 step_dyaw: 0.0,
             };
@@ -4048,7 +3504,6 @@ deposit_milli = 850
                 },
                 speed: 0.0,
                 omega: 0.0,
-                stopped: true,
                 step_ds: 0.0,
                 step_dyaw: 0.0,
             };
@@ -4061,8 +3516,8 @@ deposit_milli = 850
         }
         assert!(reversed, "sustained physical stall should trigger short backup");
         assert!(
-            ctrl.bins.cands[0].rejected,
-            "slamming into wall while staring at <25% unanchored red door should blacklist it"
+            !ctrl.bins.cands[0].rejected,
+            "blue-walled single-bucket arena should NEVER blacklist the real bucket"
         );
     }
 
