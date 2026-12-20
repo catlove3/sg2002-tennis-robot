@@ -6,6 +6,7 @@ profile=blind
 suffix=
 flags=()
 case ${1:-} in
+    --far60) profile=far60; shift ;;
     --field) profile=field$2-fixed; shift 2 ;;
     --cruise55) suffix=-55; flags=("$1"); shift ;;
     --auto55) suffix=-auto55; flags=("$1"); shift ;;

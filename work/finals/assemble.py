@@ -21,6 +21,8 @@ def checked(source, digest):
 
 
 def configure_entry(entry: Path):
+    replace(entry, "let min_area = config::get().bucket.min_area_fullres;",
+            "let min_area = 400;")
     replace(entry, "mod plan;", "mod plan;\nmod finals;\nmod boot_time;")
     # The paired P diagnostic is available even after a boot with no serial lead.
     # Keep the ten-ball and preflight paths free of measurement work.

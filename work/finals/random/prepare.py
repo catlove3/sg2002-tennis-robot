@@ -8,13 +8,17 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cruise55", action="store_true")
 parser.add_argument("--auto55", action="store_true")
+parser.add_argument("--far60", action="store_true", help="Field 2, lower-left start, extended red detection")
 parser.add_argument("--field", choices=("1", "2", "2-left"), help="Championship court, 55 with fixed prior")
 parser.add_argument("prior", nargs="?", type=Path)
 args = parser.parse_args()
 fastboot = Path(__file__).resolve().parents[3] / ".local/fastboot"
 base = fastboot / "ten-single-final/card"
 profile = "photo" if args.prior else "blind"
-if args.field:
+if args.far60:
+    profile = "far60"
+    args.prior = Path(__file__).resolve().parents[1] / "championship/field2-left.toml"
+elif args.field:
     args.cruise55 = True
     profile = "field" + args.field
     args.prior = Path(__file__).resolve().parents[1] / "championship" / (profile + ".toml")
@@ -31,8 +35,10 @@ shutil.copyfile(base / "after-field2-v2-fast.ext4", image)
 # Work exclusively on this copy. The 3:55 app starts map-free without prior.toml.
 prior = "/root/phase2-inbox/prior.toml"
 commands = [f"rm {prior}"]
-if args.auto55 or args.cruise55:
+if args.auto55 or args.cruise55 or args.far60:
     build = "ten-auto55" if args.auto55 else "ten-cruise55"
+    if args.far60:
+        build = "ten-far60"
     shutil.copyfile(fastboot / build / "out/prelim", output / "prelim")
     commands += ["rm /usr/bin/prelim", "write prelim /usr/bin/prelim",
                  "sif /usr/bin/prelim mode 0100755"]

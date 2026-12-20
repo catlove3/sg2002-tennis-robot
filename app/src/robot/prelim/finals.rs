@@ -11,8 +11,6 @@
 mod hunt;
 
 use super::*;
-use court_predict::geom::Point;
-use hunt::{GRAB_REACH_M, DROP_REACH_M};
 use hunt::{
     EncoderOdom, HuntAction, HuntController, Phase, PriorPlan, SensorFrame, TARGET_BALLS,
 };
@@ -188,42 +186,6 @@ fn log_hunt_frame(index: u64, phase_changed: bool, action: HuntAction) -> bool {
         || index.is_multiple_of(1u64 << (index.ilog2() - FULL.ilog2() + 5))
 }
 
-// Each trip stores the pickup, the drop, and the same drop after the
-// odometry correction. The first drop anchors the next run's start frame.
-#[derive(Default)]
-struct RoundMap {
-    trips: Vec<(Point, Point, Point)>,
-}
-
-impl RoundMap {
-    fn encode(&self) -> String {
-        use std::fmt::Write;
-        let bin = self.trips[0].1;
-        let mut prior = format!(
-            "frame = robot\norder_weight = 0\nbin = {:.0}, {:.0}\n",
-            bin.x * 1000.0, bin.y * 1000.0
-        );
-        let mut previous = bin;
-        for &(pick, drop, corrected_drop) in &self.trips {
-            // Estimate drift at pickup halfway between consecutive bucket visits.
-            let ball = pick + bin - (previous + drop) * 0.5;
-            writeln!(prior, "ball = {:.0}, {:.0}", ball.x * 1000.0, ball.y * 1000.0).unwrap();
-            previous = corrected_drop;
-        }
-        format!("{prior:<512}")
-    }
-
-    fn save(&self, path: &Path) -> io::Result<()> {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new().write(true).open(path)?;
-        file.write_all(self.encode().as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        unsafe { libc::sync() };
-        Ok(())
-    }
-}
-
 fn load_runtime_prior() -> Option<PriorPlan> {
     let path = Path::new(BASE).join("prior.toml");
     let text = match fs::read_to_string(&path) {
@@ -272,7 +234,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
     home_arm(&mut car, cfg, t, home_wait_ms)?;
     println!("TRIAL_CLOCK unlimited");
 
-    let mut round = RoundMap::default();
     let run_result = (|| -> io::Result<(u32, u64)> {
         let mut odom = EncoderOdom::new(t, cfg.motor.ppr);
         if let Ok((_, counts)) = car.m.counts() {
@@ -283,7 +244,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             ctrl.apply_prior(&prior);
         }
         let mut last_phase = ctrl.phase;
-        let mut pick = Point::default();
+        let mut last_drop_pos: Option<court_predict::geom::Point> = None;
         let mut index = 0u64;
 
         loop {
@@ -333,6 +294,7 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
             if phase_changed {
                 if last_phase == Phase::PostDropBackoff && ctrl.phase == Phase::PostDropTurn {
                     // Always fold arm back to ready after backing clear of the bucket rim.
+                    let _ = last_drop_pos.take();
                     settle_wheels(&mut car, &mut odom, start)?;
                     home_arm(&mut car, cfg, t, (t.lift_ms + t.pad_ms) as u64)?;
                     if let Ok((_, counts)) = car.m.counts() {
@@ -402,7 +364,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                     let held = execute_pick(&mut car, &mut odom, cfg, t, start)?;
                     ctrl.after_pick(odom.pose, us(start), held);
                     if held {
-                        pick = odom.pose.p + Point::polar(GRAB_REACH_M, odom.pose.yaw);
                         if let Some(dest) = ctrl.active_bin_goal() {
                             println!(
                                 "TEN_ROUTE {} range_mm={:.0} confirmed={} anchored={}",
@@ -420,10 +381,9 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
                 HuntAction::Release => {
                     let next_dep = ctrl.deposited + 1;
                     execute_release(&mut car, &mut odom, cfg, t, start, next_dep)?;
-                    let drop = odom.pose.p + Point::polar(DROP_REACH_M, odom.pose.yaw);
                     let shift = ctrl.after_release(odom.pose, us(start));
                     odom.correct_position(shift);
-                    round.trips.push((pick, drop, drop + shift));
+                    last_drop_pos = Some(odom.pose.p);
                     last_phase = ctrl.phase;
                     if ctrl.phase == Phase::Complete {
                         return Ok((ctrl.deposited, index));
@@ -436,8 +396,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 
     car.stop();
     let (deposited, frames) = run_result?;
-    round.save(&Path::new(BASE).join("prior.toml"))?;
-    println!("TEN_SAVED balls={}", round.trips.len());
     println!(
         "TEN_DONE {} actions={} deposited={}/{} frames={}",
         us(start),
@@ -452,24 +410,6 @@ pub(super) fn race(t: Tune, cfg: Config, start: Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn next_boot_reads_the_last_round_in_robot_coordinates() {
-        let mut round = RoundMap::default();
-        for i in 0..10 {
-            let drop = Point::new(0.0, 1.0 + 0.02 * i as f64);
-            round.trips.push((Point::new(0.5 + 0.1 * i as f64, 0.0), drop, drop));
-        }
-        let bytes = round.encode();
-        assert_eq!(bytes.len(), 512);
-        let plan = PriorPlan::parse(&bytes);
-        assert!(plan.warnings.is_empty());
-        assert_eq!(plan.balls.len(), 10);
-        assert_eq!(plan.order_bonus_m, Some(0.0));
-        assert!((plan.bin.unwrap().y - 1.0).abs() < 1e-6);
-        assert!((plan.balls[0].pos.x - 0.5).abs() < 1e-6);
-        assert!((plan.balls[1].pos.y + 0.01).abs() < 1e-6);
-    }
 
     #[test]
     fn visual_kalman_preflight_accepts_valid_profile() {

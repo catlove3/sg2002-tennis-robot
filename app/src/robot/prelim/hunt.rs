@@ -40,8 +40,8 @@ const FX_640: f64 = 584.0;
 const BALL_DIAMETER_M: f64 = 0.067;
 const BIN_DIAMETER_M: f64 = 0.190;
 const CAM_FORWARD_M: f64 = 0.055;
-pub(super) const GRAB_REACH_M: f64 = 0.210;
-pub(super) const DROP_REACH_M: f64 = 0.300;
+const GRAB_REACH_M: f64 = 0.210;
+const DROP_REACH_M: f64 = 0.300;
 const ARENA_SIZE_M: f64 = 2.40;
 const MAX_TRACKS: usize = 24;
 
@@ -249,7 +249,7 @@ impl ArenaBounds {
             return true;
         }
         if let Some(ex) = self.exact {
-            return ex.wall_margin(z) >= -0.65 && range <= 3.15;
+            return ex.wall_margin(z) >= -0.65 && range <= 3.40;
         }
         range <= 3.80
     }
@@ -522,7 +522,7 @@ pub(super) fn project_ball(
 
 /// Project a segmented red bucket into world `(x, y)` with covariance.
 /// Supports long-range corner-to-corner detection across the 2.4 m arena
-/// (`area_ratio >= 0.004`, matching `min_area_fullres = 1000`).
+/// (`area_ratio >= 0.0012`, 400 full-resolution pixels upstream).
 pub(super) fn project_bin(
     pose: Pose,
     r: BucketResult,
@@ -530,7 +530,7 @@ pub(super) fn project_bin(
     _img_h: i32,
     fx_640: f64,
 ) -> Option<(Point, Cov2, f64, f64)> {
-    if img_w <= 0 || r.area_ratio < 0.004 || r.w < 10 || r.h < 8 {
+    if img_w <= 0 || r.area_ratio < 0.0012 || r.w < 10 || r.h < 8 {
         return None;
     }
     let w = img_w as f64;
@@ -1436,7 +1436,7 @@ impl SingleBin {
     ///
     /// - NEVER blacklists on negative observation (`misses`)!
     /// - Before drop #1: immediately locks onto the largest non-rejected live
-    ///   red region (`area >= 0.004`) across the full 2.4 m arena.
+    ///   red region (`area >= 0.0012`) across the full 2.4 m arena.
     /// - After drop #1 (anchored): accepts live sightings within 1.85 m of the
     ///   anchored bucket (absorbs heavy shiny-tile odometry drift!), OR any
     ///   close strong bucket (`area >= 0.15`), OR any non-rejected sighting
@@ -1485,10 +1485,10 @@ impl SingleBin {
                 let dist = (z - anchor_pos).norm();
                 // Normal return: 0.85 m gate keeps anchored bucket immune to
                 // unrelated red spectators while absorbing normal slip.
-                // Recovery 360° scan (`scanning`): expands to 1.35 m so heavy
+                // Recovery 360° scan (`scanning`): expands to 1.85 m so heavy
                 // shiny-tile odometry drift still re-acquires the real bucket
                 // without letting an outside-wall red door hijack it.
-                let ok = close_strong || dist <= 0.85 || (scanning && dist <= 1.35);
+                let ok = close_strong || dist <= 0.85 || (scanning && dist <= 1.85);
                 if ok && best.is_none_or(|(bd, _, _, _)| dist < bd) {
                     best = Some((dist, r, z, cov_r));
                 }
@@ -1864,11 +1864,11 @@ impl HuntController {
         self.reset_align();
     }
 
-    /// Add five PWM points on fast, nearly straight runs to the ball or bucket.
+    /// Add ten PWM points on fast, nearly straight runs to the ball or bucket.
     pub(super) fn drive_scale(&self, left: i32, right: i32, _pose: Pose) -> i32 {
         let cruise = matches!(self.phase, Phase::ChaseBall | Phase::ReturnToBin)
             && left.min(right) >= 90;
-        self.cfg.motor.speed_scale + if cruise { 5 } else { 0 }
+        self.cfg.motor.speed_scale + if cruise { 10 } else { 0 }
     }
 
     /// Called right after the arm completes a pick cycle.
@@ -2693,7 +2693,7 @@ impl HuntController {
 
         let cfg = self.cfg.bucket;
         // IMMEDIATELY lock onto ANY live red bucket sighting (even across the
-        // full 2.4 m arena at area >= 0.004) — NEVER spin past the real bucket
+        // full 2.4 m arena at area >= 0.0012) — NEVER spin past the real bucket
         // and NEVER take 2.4-second blind detours into walls!
         self.active_detour = None;
         let servo_red = self.bins.active_visible();
@@ -3288,6 +3288,25 @@ deposit_milli = 850
     }
 
     #[test]
+    fn small_distant_red_bucket_guides_return() {
+        let (t, cfg) = test_tune_and_cfg();
+        let mut ctrl = HuntController::new(t, cfg, 10);
+        ctrl.phase = Phase::ReturnToBin;
+        ctrl.bin_scan_mode = true;
+        ctrl.bounds.set_exact(ExactArena::from_start_mm(250., 2150., 0.));
+        let r = BucketResult {
+            x: 298, y: 0, w: 44, h: 12, cx: 320, cy: 6,
+            area_ratio: 400.0 / (640.0 * 480.0),
+        };
+        let frame = SensorFrame {
+            stamp_us: 20000, now_us: 50000, w: 640, h: 480,
+            balls: &[], red_regions: &[r], encoder_valid: true,
+            pose: Pose::default(), speed: 0., omega: 0., step_ds: 0., step_dyaw: 0.,
+        };
+        assert!(matches!(ctrl.step(&frame), HuntAction::Drive(l, r) if l > 0 && r > 0));
+    }
+
+    #[test]
     fn single_bin_rejects_far_door_ranks_real_bucket_and_locks_after_drop() {
         let mut bins = SingleBin::new();
         let mut bounds = ArenaBounds::default();
@@ -3462,8 +3481,8 @@ deposit_milli = 850
         assert_eq!(ctrl.drive_scale(94, 94, pose), 50);
         for phase in [Phase::ChaseBall, Phase::ReturnToBin] {
             ctrl.phase = phase;
-            assert_eq!(ctrl.drive_scale(100, 100, pose), 55);
-            assert_eq!(ctrl.drive_scale(90, 100, pose), 55);
+            assert_eq!(ctrl.drive_scale(100, 100, pose), 60);
+            assert_eq!(ctrl.drive_scale(90, 100, pose), 60);
             assert_eq!(ctrl.drive_scale(100, 89, pose), 50);
             assert_eq!(ctrl.drive_scale(46, 46, pose), 50);
             assert_eq!(ctrl.drive_scale(-50, -50, pose), 50);
