@@ -8,12 +8,17 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cruise55", action="store_true")
 parser.add_argument("--auto55", action="store_true")
+parser.add_argument("--field", choices=("1", "2"), help="Championship court, 55 with automatic memory")
 parser.add_argument("prior", nargs="?", type=Path)
 args = parser.parse_args()
 fastboot = Path(__file__).resolve().parents[3] / ".local/fastboot"
 base = fastboot / "ten-single-final/card"
 profile = "photo" if args.prior else "blind"
-if args.auto55:
+if args.field:
+    args.auto55 = True
+    profile = "field" + args.field
+    args.prior = Path(__file__).resolve().parents[1] / "championship" / (profile + ".toml")
+elif args.auto55:
     profile += "-auto55"
 elif args.cruise55:
     profile += "-55"
