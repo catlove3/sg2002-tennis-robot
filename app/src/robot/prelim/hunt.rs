@@ -1767,6 +1767,7 @@ pub(super) struct HuntController {
     explore_count: u32,
     backoff_goal_m: f64,
     pre_return_backoff_m: f64,
+    miss_backoff_m: f64,
     turn_goal_rad: f64,
     turn_dir: i32,
     return_stall_count: u8,
@@ -1810,6 +1811,7 @@ impl HuntController {
             explore_count: 0,
             backoff_goal_m: 0.16,
             pre_return_backoff_m: 0.0,
+            miss_backoff_m: 0.0,
             turn_goal_rad: 0.0,
             turn_dir: 1,
             return_stall_count: 0,
@@ -1892,29 +1894,34 @@ impl HuntController {
         self.phase_dist = 0.0;
 
         if held {
+            self.miss_backoff_m = 0.0;
             let grab_pt = pose.p + Point::polar(GRAB_REACH_M, pose.yaw);
             self.bounds.observe_interior(grab_pt, 0.06);
             self.balls.clear_near(grab_pt, 0.22);
-            // If an adjacent ball sits inside our in-place turn sweep zone and
-            // backing up 10 cm is safe, clear it before spinning toward the bin.
-            let p_back = pose.p - Point::polar(0.12, pose.yaw);
-            self.pre_return_backoff_m = if self.balls.has_side_ball(pose)
+            // Back up 12 cm clear before spinning if either (a) we grabbed a
+            // wall-adjacent ball facing the blue fence, or (b) another loose
+            // ball sits inside our turn sweep zone.
+            let p_front = pose.p + Point::polar(0.20, pose.yaw);
+            let p_back = pose.p - Point::polar(0.14, pose.yaw);
+            let facing_wall = self.bounds.wall_margin(p_front) < 0.16;
+            self.pre_return_backoff_m = if (facing_wall || self.balls.has_side_ball(pose))
                 && self.bounds.wall_margin(p_back) >= 0.18
                 && !self.balls.ball_behind(pose, 0.28)
             {
-                0.10
+                0.12
             } else {
                 0.0
             };
             if self.bins.select_best(pose, &self.bounds).is_none() {
-                // Unknown single bucket hasn't entered camera FOV yet:
-                // spin 360° in place immediately rather than driving blind!
                 self.bin_scan_mode = true;
                 self.turn_dir = self.search_side;
             }
             self.phase = Phase::ReturnToBin;
         } else {
+            // Missed grab (`TEN_GRIP Missed`): always back straight up 12 cm
+            // to restore clean camera view instead of pecking the same spot.
             self.pre_return_backoff_m = 0.0;
+            self.miss_backoff_m = 0.12;
             self.phase = Phase::SeekBall;
         }
     }
@@ -1988,29 +1995,29 @@ impl HuntController {
         HuntAction::Drive(speed + bias, speed - bias)
     }
 
-    /// Adaptive anti-stiction in-place spin: starts at `base_spd` (at least
-    /// `t.search` / 32) and ramps smoothly (+8 every 2 stalled frames up to 62)
-    /// whenever low battery or tile seams hold the wheels stationary.
+    /// Adaptive anti-stiction in-place spin: kicks immediately on frame 1 when
+    /// starting from rest (`+8`, `+16`, `+24` up to 62) to eliminate dead pauses.
     fn spin(&mut self, v: &SensorFrame<'_>, turn_right: i32, base_spd: i32) -> HuntAction {
         if v.step_dyaw.abs() < 0.006 {
             self.spin_stall_frames = self.spin_stall_frames.saturating_add(1).min(12);
         } else {
             self.spin_stall_frames = 0;
         }
-        let boost = ((self.spin_stall_frames / 2) * 8) as i32;
-        let spd = (base_spd.max(32) + boost).min(62);
+        let boost = (((self.spin_stall_frames + 1) / 2) * 8) as i32;
+        let spd = (base_spd.max(35) + boost).min(62);
         self.steer(0, turn_right.signum() * spd)
     }
 
-    /// Adaptive anti-stiction forward crawl speed for close ball/bucket approach.
+    /// Adaptive anti-stiction forward crawl speed for close ball/bucket approach:
+    /// boosts immediately on frame 1 from rest so chassis never hesitates.
     fn crawl_speed(&mut self, v: &SensorFrame<'_>, base: i32, cap: i32) -> i32 {
         if v.speed.abs() < 0.020 {
             self.creep_stall_frames = self.creep_stall_frames.saturating_add(1).min(12);
         } else {
             self.creep_stall_frames = 0;
         }
-        let boost = ((self.creep_stall_frames / 2) * 8) as i32;
-        (base + boost).min(cap.min(68))
+        let boost = (((self.creep_stall_frames + 1) / 2) * 8) as i32;
+        (base.max(34) + boost).min(cap.min(68))
     }
 
     fn reset_align(&mut self) {
@@ -2020,8 +2027,8 @@ impl HuntController {
         self.align_flip_count = 0;
     }
 
-    /// Real-hardware continuous fine alignment with adaptive anti-stiction ramp:
-    /// Never uses low-torque sub-30 speeds that freeze on low battery or tiles.
+    /// Real-hardware continuous fine alignment without premature mid-turn stops:
+    /// brakes ONLY when angular momentum predicts arrival at/past center.
     fn fine_pivot(
         &mut self,
         v: &SensorFrame<'_>,
@@ -2037,7 +2044,6 @@ impl HuntController {
                 self.align_stall_frames = 0;
             }
         }
-        let abs_err = err_px.abs();
         let sign = err_px.signum();
         if self.align_last_sign != 0 && sign != 0 && sign == -self.align_last_sign {
             self.align_flip_count = self.align_flip_count.saturating_add(1).min(3);
@@ -2045,10 +2051,7 @@ impl HuntController {
         }
         let x_pred = err_px as f64 + v.omega * (ahead + 0.095) * fx;
 
-        if x_pred.abs() <= f64::from(dead_px)
-            || (err_px as f64) * x_pred < 0.0
-            || (abs_err < 85 && v.omega.abs() > 0.38)
-        {
+        if x_pred.abs() <= f64::from(dead_px) || (err_px as f64) * x_pred < 0.0 {
             self.last_fine_pivot = false;
             return HuntAction::Brake;
         }
@@ -2056,8 +2059,8 @@ impl HuntController {
         self.align_last_sign = sign;
         self.last_fine_pivot = true;
 
-        let base_spd = self.t.search.max(32);
-        let boost = ((self.align_stall_frames / 2) * 8) as i32;
+        let base_spd = self.t.search.max(35);
+        let boost = (((self.align_stall_frames + 1) / 2) * 8) as i32;
         let turn_spd = (base_spd + boost).min(60);
         self.steer(0, sign * turn_spd)
     }
@@ -2428,6 +2431,20 @@ impl HuntController {
 
     fn step_seek(&mut self, v: &SensorFrame<'_>, playable: &[Detection]) -> HuntAction {
         self.reset_align();
+        // After a missed grab, back straight up 12 cm first so the ball
+        // re-enters clean camera range instead of pecking the exact same spot.
+        if self.miss_backoff_m > 0.0 {
+            self.phase_dist += v.step_ds.abs();
+            let elapsed_us = v.now_us.saturating_sub(self.phase_start_us);
+            if self.phase_dist >= self.miss_backoff_m || elapsed_us >= 750_000 {
+                self.miss_backoff_m = 0.0;
+                self.phase_dist = 0.0;
+                self.phase_start_us = v.now_us;
+                return HuntAction::Brake;
+            }
+            return self.steer(-self.cfg.chassis.backward_speed.max(45), 0);
+        }
+
         // 1. Live visible ball always wins immediately.
         if let Some(best) = self.pick_best_visible(v, playable) {
             return self.enter_chase(v, playable, best.index);
@@ -2570,22 +2587,35 @@ impl HuntController {
             self.search_side = raw.signum();
         }
         let fx = self.fx_est * (v.w as f64 / 640.0);
-        // Proven real-hardware centering window (commit 9d30e50 + stiction floor):
-        // widens slightly with box width on final approach and after 2 flips.
-        let base_center = self.t.center_px.max(20);
+        // Decisive centering window (26 px ≈ 2.5°, well inside the 9 cm claw)
+        // so the robot locks cleanly without hesitating on sub-degree jitter.
+        let base_center = self.t.center_px.max(26);
         let eff_center = if self.align_flip_count >= 2 {
-            (base_center + 20).min((0.085 * fx) as i32)
+            (base_center + 20).min((0.095 * fx) as i32)
         } else {
             base_center
         }
-        .max((b.w * 0.10) as i32);
+        .max((b.w * 0.11) as i32);
         let centered = raw.abs() <= eff_center;
         let close = self.cfg.grab.grab_area;
         let c = self.cfg.chassis;
 
-        // Proven real-hardware wheel-speed coast-compensated immediate Pick
-        // (exact commit 9d30e50 / run 44 logic: NEVER stall in front of the ball
-        // waiting on brake_frames or backup loops).
+        // If clearly overshot right under the bumper while uncentered, step back cleanly.
+        if !centered && area >= close * 1.45 && self.backup_frames < 8 {
+            self.backup_frames = self.backup_frames.saturating_add(1);
+            self.reset_align();
+            return self.steer(-self.cfg.chassis.backward_speed.max(45), 0);
+        }
+        self.backup_frames = 0;
+
+        // Shed excess speed on slippery tiles BEFORE entering grab range
+        // (ONLY when moving fast > 0.14 m/s — never stops dead!).
+        if area >= 0.22 && v.speed > 0.14 {
+            self.creep_stall_frames = 0;
+            return HuntAction::Brake;
+        }
+
+        // Proven real-hardware wheel-speed coast-compensated immediate Pick.
         let depth_at_grab = fx * BALL_DIAMETER_M / f64::from(frame_area * close).sqrt();
         let coast_m = v.speed.max(0.0) * 0.085;
         let brake_area = close / (1.0 + coast_m / depth_at_grab).powi(2) as f32;
@@ -2612,17 +2642,18 @@ impl HuntController {
         self.reset_align();
         self.preview = e.approach_area(Duration::from_secs_f32(ahead));
         let size = area.max(self.preview);
+        let mid_end = c.chase_mid_area.min(0.085);
         let speed = if size < c.chase_far_area {
             self.creep_stall_frames = 0;
             self.t.far
-        } else if size < c.chase_mid_area {
+        } else if size < mid_end {
             self.creep_stall_frames = 0;
-            let span = (c.chase_mid_area - c.chase_far_area).max(0.01) * 0.5;
-            let frac = ((c.chase_mid_area - size) / span).clamp(0.0, 1.0);
+            let span = (mid_end - c.chase_far_area).max(0.01) * 0.6;
+            let frac = ((mid_end - size) / span).clamp(0.0, 1.0);
             self.t.near + ((self.t.mid - self.t.near) as f32 * frac).round() as i32
         } else {
-            // Smooth proven near-speed roll with adaptive anti-stiction ramp
-            // so low battery or tile seams can NEVER freeze in front of a ball.
+            // Smooth near-speed roll with immediate anti-stiction kick
+            // so low battery or tile seams never cause hesitation.
             self.crawl_speed(v, self.t.near, self.t.mid)
         };
         let x = (e.cx + e.vx_px_s * ahead - aim as f32) as i32;
@@ -2656,7 +2687,7 @@ impl HuntController {
                 self.phase_dist = 0.0;
                 return HuntAction::Brake;
             }
-            return self.steer(-self.cfg.chassis.backward_speed, 0);
+            return self.steer(-self.cfg.chassis.backward_speed.max(45), 0);
         }
 
         let cfg = self.cfg.bucket;
@@ -2682,19 +2713,20 @@ impl HuntController {
                 base_dead
             };
             let centered = x.abs() <= dead;
+            let release_centered = x.abs() <= dead.max(95);
             let near = r.area_ratio >= cfg.area_brake;
             let at_bin = r.area_ratio >= cfg.area_deposit;
 
-            // Exact proven real-hardware release trigger (commit 9d30e50):
-            // execute_release brakes and opens the jaw immediately on this frame.
-            if centered && at_bin {
+            // At the 19 cm bucket rim, release immediately within 95 px (~1.5 cm)
+            // instead of pivoting in place against the rim!
+            if release_centered && at_bin {
                 self.reset_align();
                 self.brake_frames = 0;
                 return HuntAction::Release;
             }
             self.brake_frames = 0;
 
-            if x.abs() > 155 || ((near || at_bin) && !centered) {
+            if x.abs() > 155 || (near && !centered) {
                 return self.fine_pivot(v, x, dead, fx, ahead);
             }
 
