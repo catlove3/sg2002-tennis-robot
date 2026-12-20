@@ -6,15 +6,17 @@
 | --- | --- | --- | --- |
 | [场地一](field1.toml) | 左下 (250, 2150) | 右上 (2150, 250) | 向右 |
 | [场地二](field2.toml) | 右下 (2150, 2150) | 左上 (250, 250) | 向左 |
+| [场地二左下起步](field2-left.toml) | 左下 (250, 2150) | 左上 (250, 250) | 向右 |
 
 两场的十球相同。上下排纵坐标为 500、1900，各排横坐标为 500、1200、1900。中排纵坐标为 1200，横坐标为 250、725、1675、2150。
 
 使用 [55 档固定先验版](../random/README.md)。每次上电直接跑，均从同一份场地图开始。实时视觉和卡尔曼跟踪只在当盘更新，结束时不写回先验。各盘复现起点和朝向。
 
-在项目根目录使用原 55 档构建产物 `.local/fastboot/ten-cruise55/out/prelim`（提交 `360f157`，程序 SHA-256 前缀 `d9d6a336f9d8`）生成两份独立镜像。分场后用对应场号写一份卡。以下最后一行以场地一为例，场地二将末尾改成 2。
+在项目根目录使用原 55 档构建产物 `.local/fastboot/ten-cruise55/out/prelim`（提交 `360f157`，程序 SHA-256 前缀 `d9d6a336f9d8`）生成两份独立镜像。分场后用对应场号写一份卡。以下最后一行以场地一为例，场地二按图右下起步用 2，现场允许左下起步时用 2-left。
 
 ```bash
 python3 work/finals/random/prepare.py --field 1
 python3 work/finals/random/prepare.py --field 2
+python3 work/finals/random/prepare.py --field 2-left
 bash work/finals/random/install.sh --field 1
 ```

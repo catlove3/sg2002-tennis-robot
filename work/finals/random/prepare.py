@@ -8,7 +8,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cruise55", action="store_true")
 parser.add_argument("--auto55", action="store_true")
-parser.add_argument("--field", choices=("1", "2"), help="Championship court, 55 with fixed prior")
+parser.add_argument("--field", choices=("1", "2", "2-left"), help="Championship court, 55 with fixed prior")
 parser.add_argument("prior", nargs="?", type=Path)
 args = parser.parse_args()
 fastboot = Path(__file__).resolve().parents[3] / ".local/fastboot"
