@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (i, image) in args.enumerate() {
         let (frame, _) = pre.image_to_i422(&std::fs::read(image)?, 640, 480)?;
         let mut boxes = if mode != "stock" {
-            model.infer_b08_raw(&frame, cfg, Some(&mut grid))?
+            model.infer_b08_raw(&frame, cfg, Some(&mut grid), &mut Default::default())?
         } else {
             model.infer(&frame, cfg)?
         };

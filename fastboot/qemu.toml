@@ -1,9 +1,0 @@
-features = [
-  "starry-kernel/ext4-noatime",
-  "axplat-dyn/thead-mae",
-  "ax-runtime/rtc",
-  "ax-driver/serial",
-  "ax-driver/virtio-blk",
-]
-log = "Warn"
-target = "riscv64gc-unknown-none-elf"

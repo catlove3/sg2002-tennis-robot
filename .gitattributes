@@ -1,1 +1,3 @@
 * -text
+*.cvimodel binary
+*.elf binary

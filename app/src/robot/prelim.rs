@@ -1,6 +1,8 @@
 //! Dedicated one-metre qualifier. Fixed hardware paths from the supplied card.
 //! Paired Wi-Fi can start one run, select boot mode or inspect the hardware.
 mod plan;
+mod finals;
+mod boot_time;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -60,18 +62,20 @@ pub fn entry() -> io::Result<()> {
     match flag {
         "--check" | "--check-stage" => {
             fs::metadata(t.file())?;
+            finals::preflight(t, cfg)?;
             println!(
-                "R09_CONFIG model={} speed={} pickup={} bin={} turn={:?} count={}",
+                "R09_CONFIG model={} speed={} pickup={} bin={} turn={:?} count={} ten field={} rule={:?}",
                 t.model,
                 t.far,
                 t.grab_milli,
                 t.deposit_milli,
                 cfg.grab.grab_turn_direction,
-                cfg.grab.grab_turn_count
+                cfg.grab.grab_turn_count, finals::FIELD, finals::RULE
             );
             Ok(())
         }
         "--probe" => {
+            boot_time::report();
             let status = ChassisProbe::open(DRIVE)?.status()?;
             println!(
                 "R09_BASE state={} rpm={:?} idle={}",
@@ -102,9 +106,10 @@ pub fn entry() -> io::Result<()> {
             println!("R09_LOOK_DONE no_uart");
             Ok(())
         }
-        "--once-approach" | "--once-race" => {
+        "--once-race" => finals::race(t, cfg, start),
+        "--once-approach" => {
             let mut vision = Vision::open(t, start)?;
-            let race = flag == "--once-race";
+            let race = false;
             let mut car = Car::open(t, cfg, start, race)?;
             println!("TRIAL_CLOCK unlimited");
             let result = run(&mut vision, &mut car, t, cfg, start, race);
@@ -284,7 +289,7 @@ impl Vision {
             confidence_threshold: self.t.score_milli as f32 / 1000.,
             ..Default::default()
         };
-        let min_area = config::get().bucket.min_area_fullres;
+        let min_area = 400;
         // Red is out of view at the start. Avoid a full red pass on the
         // outward straight. On return skip the TPU altogether.
         let boxes = if returning {

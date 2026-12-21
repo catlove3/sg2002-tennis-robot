@@ -6,7 +6,9 @@ impl YoloModel {
         frame: &CameraFrame,
         config: InferenceConfig,
         grid: Option<&mut [u8]>,
+        timing: &mut super::InferTiming,
     ) -> Result<Vec<Detection>, TpuError> {
+        let begin = std::time::Instant::now();
         use crate::b08::{prepare, Decode, Head};
         use crate::detector::Box2d;
         let (w, h) = self.input_dimensions();
@@ -27,10 +29,14 @@ impl YoloModel {
         }
         let dst = unsafe { slice::from_raw_parts_mut(ptr, len) };
         prepare(&frame.pixels, src, dst, (w as usize, h as usize), grid).map_err(TpuError::new)?;
+        timing.preprocess_us = begin.elapsed().as_micros() as i64;
+        let start = std::time::Instant::now();
         let rc = unsafe { CVI_NN_Forward(self.model, self.inputs, 1, self.outputs, 1) };
         if rc != CVI_RC_SUCCESS {
             return Err(TpuError::new(format!("B08 forward failed {rc}")));
         }
+        timing.forward_us = start.elapsed().as_micros() as i64;
+        let post = std::time::Instant::now();
         let output = unsafe { &mut *self.outputs };
         let dims = self.output_shapes[0].dim;
         let count = output.count;
@@ -57,7 +63,7 @@ impl YoloModel {
         let (boxes, n) = decoder
             .run(values, dims[2] as usize)
             .map_err(TpuError::new)?;
-        Ok(boxes[..n]
+        let found = boxes[..n]
             .iter()
             .map(|b| Detection {
                 bbox: Box2d {
@@ -71,6 +77,8 @@ impl YoloModel {
                 batch_idx: 0,
             })
             .filter(|d| crate::tracking::valid_box(d, src.0 as i32, src.1 as i32))
-            .collect())
+            .collect();
+        timing.postprocess_us = post.elapsed().as_micros() as i64;
+        Ok(found)
     }
 }

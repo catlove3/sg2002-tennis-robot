@@ -1850,3 +1850,140 @@ mod tests {
         ));
     }
 }
+#[cfg(test)]
+mod b08_alignment {
+    use super::*;
+
+    #[test]
+    fn frame_equivalence() {
+        let mut seed = 925u32;
+        let preset = color_preset(config::BucketColor::Red);
+        for (w, h, dw, dh) in [
+            (640, 480, 640, 480),
+            (640, 360, 640, 480),
+            (640, 480, 512, 384),
+            (640, 480, 768, 576),
+            (62, 34, 94, 78),
+            (66, 34, 62, 28),
+            (4, 2, 4, 4),
+            (2, 128, 32, 32),
+            (130, 2, 32, 32),
+        ] {
+            let frame: Vec<_> = (0..w * h * 2)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let mut expected = vec![0; dw * dh * 3 / 2];
+            crate::image_bridge::yuv422p_to_yuv420p_scaled(
+                &frame,
+                &mut expected,
+                w as i32,
+                h as i32,
+                dw as i32,
+                dh as i32,
+            )
+            .unwrap();
+            let mut actual = vec![42; expected.len()];
+            let mut red = vec![42; w * h / 2];
+            crate::b08::prepare(&frame, (w, h), &mut actual, (dw, dh), Some(&mut red)).unwrap();
+            assert!(actual == expected, "{w}x{h} -> {dw}x{dh}");
+            let layout = ChromaLayout::for_format(PlanarFormat::I422, w as i32, h as i32);
+            for (i, &got) in red.iter().enumerate() {
+                let (h, s, v) = sample_hsv(&frame, w, &layout, i % (w / 2), i / (w / 2));
+                assert_eq!(got, preset.matches(h, s, v) as u8);
+            }
+            actual.fill(42);
+            crate::b08::prepare(&frame, (w, h), &mut actual, (dw, dh), None).unwrap();
+            assert!(actual == expected);
+        }
+    }
+
+    #[test]
+    fn red_exhaustive() {
+        let preset = color_preset(config::BucketColor::Red);
+        // All 256^3 YUV combinations in 256 strips. Two identical luma
+        // values isolate the predicate from the averaging tested above.
+        let n = 256 * 512;
+        let mut frame = vec![0; n * 2];
+        let mut dst = vec![0; n * 3 / 2];
+        let mut mask = vec![0; n / 2];
+        for i in 0..n / 2 {
+            frame[n + i] = (i / 256) as u8;
+            frame[n + n / 2 + i] = i as u8;
+        }
+        for y in 0..=255 {
+            frame[..n].fill(y);
+            crate::b08::prepare(&frame, (512, 256), &mut dst, (512, 256), Some(&mut mask)).unwrap();
+            for (i, &got) in mask.iter().enumerate() {
+                let (r, g, b) = yuv_to_rgb(y, (i / 256) as u8, i as u8);
+                let (h, s, v) = rgb2hsv(r, g, b);
+                assert_eq!(got, preset.matches(h, s, v) as u8, "y={y} uv={i}");
+            }
+        }
+    }
+}
+
+/// B08's red mask has one sample for each pair of adjacent I422 pixels.
+pub(crate) fn red_components(
+    mask: &[u8],
+    w: i32,
+    h: i32,
+    min_area: i32,
+    regions: &mut Vec<BucketResult>,
+) -> Option<BucketResult> {
+    regions.clear();
+    if !valid_shape(w, h, PlanarFormat::I422) {
+        return None;
+    }
+    let layout = ChromaLayout::for_format(PlanarFormat::I422, w, h);
+    if mask.len() != layout.sample_count() {
+        return None;
+    }
+    let fullres = |b: BucketBox| BucketResult {
+        area_ratio: b.area as f32 / mask.len() as f32,
+        x: b.x * 2,
+        y: b.y,
+        w: b.w * 2,
+        h: b.h,
+        cx: b.x * 2 + b.w,
+        cy: b.y + b.h / 2,
+    };
+    components::visit_components(
+        layout.cw as usize,
+        layout.ch as usize,
+        layout.min_area_chroma(min_area),
+        |x, y| mask[y * layout.cw as usize + x] != 0,
+        |b| regions.push(fullres(b)),
+    )
+    .map(fullres)
+}
+
+/// Reuse the same B08 red-only path used during inspection on scaled inputs.
+/// Neither colour conversion to I420 nor the tennis network is needed on return.
+pub(crate) fn scan_red(i422: &[u8], grid: &mut [u8], w: i32, h: i32) -> std::io::Result<()> {
+    if w != 640 || !matches!(h, 360 | 480) {
+        return Err(std::io::Error::other("red frame size"));
+    }
+    let n = (w * h) as usize;
+    if i422.len() != 2 * n || grid.len() != n / 2 {
+        return Err(std::io::Error::other("red frame length"));
+    }
+    let (y, uv) = i422.split_at(n);
+    let (u, v) = uv.split_at(n / 2);
+    // SAFETY: tight Y, U, V slices cover N, N/2, N/2 bytes. Output is a
+    // disjoint N/2 byte grid. A null I420 destination selects mask-only.
+    unsafe {
+        crate::b08::fused_i422_to_i420_and_redgrid_rvv(
+            y.as_ptr(),
+            u.as_ptr(),
+            v.as_ptr(),
+            w as usize,
+            h as usize,
+            std::ptr::null_mut(),
+            grid.as_mut_ptr(),
+        );
+    }
+    Ok(())
+}

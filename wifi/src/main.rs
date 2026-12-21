@@ -1,5 +1,4 @@
-//! Small paired maintenance service. No shell, arbitrary paths, boot changes,
-//! firmware operations, or remote execution of uploaded code.
+//! Paired robot service with signed controller updates and fixed trial commands.
 use ring::digest::{Context, SHA256};
 use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -21,6 +20,8 @@ use std::{
 #[cfg(feature = "guest-test")]
 mod guest;
 mod observe;
+mod race;
+mod update;
 mod slots;
 use slots::{check, key_ok, sha_file};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -95,6 +96,12 @@ fn serve_one(conn: &mut impl Read, test: bool, last: &mut String) -> Result<Stri
     let size = u32::from_be_bytes(frame[5..9].try_into()?) as usize;
     let key = std::str::from_utf8(&frame[9..])?;
     need(key_ok(key), "digest")?;
+    if !test && matches!(action, b'H' | b'F') {
+        return update::request(conn, action, key, size);
+    }
+    if !test && matches!(action, b'I' | b'T' | b'O' | b'U' | b'D' | b'J' | b'K') {
+        return race::request(conn, action, key, size);
+    }
     let blank = key.as_bytes().iter().all(|n| *n == b'0');
     need(
         blank == matches!(action, b'S' | b'M' | b'V' | b'L' | b'G'),
@@ -102,7 +109,7 @@ fn serve_one(conn: &mut impl Read, test: bool, last: &mut String) -> Result<Stri
     )?;
     need(size == 0 || matches!(action, b'W' | b'P' | b'B'), "size")?;
     let text = match action {
-        b'S' => format!("{VERSION} debug=manual autorun=off\nselected={}\nversions={}\ncalibration={}\ncamera={}\nobserver=22\nroutes=shadow120\n",
+        b'S' => format!("{VERSION} debug=direct autorun=configurable\nselected={}\nversions={}\ncalibration={}\ncamera={}\nobserver=22\nroutes=shadow120\n",
             slots::selected()?, slots::versions()?.join(","),slots::source()?,
             Path::new("/dev/cvi-usb-camera0").exists()),
         b'M' => format!("model_sha256={}\n",sha_file(MODEL)?),
@@ -176,13 +183,14 @@ fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let test = match args.as_slice() {
         [s] if s == "--version" => {
-            println!("{VERSION} manual TLS1.3");
+            println!("{VERSION} direct TLS1.3");
             return Ok(());
         }
         #[cfg(feature = "guest-test")]
         [s] if s == "--loopback" => true,
         #[cfg(feature = "guest-test")]
         [s] if s == "--guest-client" => return guest::probe(),
+        [s] if s == "--boot" => return race::boot(),
         [s] if s == "--serve" => false,
         _ => return Err("p2wifi --serve | --version".into()),
     };
@@ -213,7 +221,7 @@ fn run() -> Result<()> {
     } else {
         ADDRESS
     };
-    let listener = TcpListener::bind(endpoint).map_err(|e| format!("bind {endpoint}: {e}"))?;
+    let listener = race::wait_for_ap(endpoint, || TcpListener::bind(endpoint), std::thread::sleep).map_err(|e| format!("bind {endpoint}: {e}"))?;
     println!("P2_WIFI_READY {}", listener.local_addr()?);
     io::stdout().flush()?;
     for incoming in listener.incoming() {

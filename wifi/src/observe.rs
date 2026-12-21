@@ -29,7 +29,7 @@ pub fn collect([index, count]: [u8; 2]) -> Result<String> {
     let (exit, out) = bounded(cmd)?;
     report(exit, &out)
 }
-fn bounded(mut cmd: Command) -> Result<(i32, Vec<u8>)> {
+pub(super) fn bounded(mut cmd: Command) -> Result<(i32, Vec<u8>)> {
     let mut child = cmd
         .current_dir("/")
         .env_clear()

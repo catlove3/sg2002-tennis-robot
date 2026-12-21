@@ -13,9 +13,11 @@ name = "akars"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "court-predict",
  "image",
  "libc",
  "serde",
+ "tennis-route-core",
  "tokio",
  "toml",
  "zune-core",
@@ -113,6 +115,13 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "court-predict"
+version = "0.1.0"
+dependencies = [
+ "tennis-route-core",
+]
 
 [[package]]
 name = "crc32fast"
@@ -545,6 +554,10 @@ name = "sync_wrapper"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+
+[[package]]
+name = "tennis-route-core"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"
