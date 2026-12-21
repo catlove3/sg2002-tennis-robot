@@ -19,6 +19,7 @@ name = "qbg_detect"
 required-features = ["qbg-lab"]
 
 [dependencies]
+court-predict = { path = "../kalman" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 serde = { version = "1.0.228", features = ["derive"] }
 tokio = { version = "1.52.3", features = ["net", "rt-multi-thread", "time"] }
@@ -32,3 +33,5 @@ libc = "0.2"
 
 [profile.release]
 lto = "thin"
+strip = true
+overflow-checks = true

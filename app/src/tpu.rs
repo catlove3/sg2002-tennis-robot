@@ -206,6 +206,8 @@ mod imp {
     // it across threads; we only move ownership into the worker.
     unsafe impl Send for YoloModel {}
 
+    #[cfg(any(target_arch = "riscv64", feature = "cmodel"))]
+    include!("b08_infer.rs");
     impl YoloModel {
         pub fn open(path: &Path) -> Result<Self, TpuError> {
             let c_path = CString::new(path.as_os_str().as_bytes())
@@ -637,6 +639,8 @@ mod imp {
 
     pub struct YoloModel;
 
+    #[cfg(any(target_arch = "riscv64", feature = "cmodel"))]
+    include!("b08_infer.rs");
     impl YoloModel {
         #[cfg(feature = "qbg-lab")]
         pub fn open_gate4(path: &Path) -> Result<Self, TpuError> {

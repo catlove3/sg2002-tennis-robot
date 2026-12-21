@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_TPU_SDK_DIR: &str = "toolchains/tpu-sdk-sg200x";
 
 fn main() {
+    link_b08();
     println!("cargo:rerun-if-env-changed=AKARS_TPU_SDK_DIR");
     println!("cargo:rerun-if-env-changed=AKARS_CMODEL_DIR");
 
@@ -50,4 +51,25 @@ fn require_dir(label: &str, path: &Path) {
         "{label} directory does not exist: {}",
         path.display()
     );
+}
+
+fn link_b08() {
+    use std::process::Command;
+    let rv = env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "riscv64";
+    let prefix = if rv {
+        let dir = env_path("AKARS_TOOLCHAIN_DIR").expect("set AKARS_TOOLCHAIN_DIR");
+        format!("{}/bin/riscv64-unknown-linux-musl-", dir.display())
+    } else { String::new() };
+    let out = env_path("OUT_DIR").unwrap();
+    let mut cc = Command::new(format!("{prefix}gcc"));
+    if rv { cc.args(["-march=rv64gc", "-mabi=lp64d"]); }
+    assert!(cc.args(["-O3", "-ffp-contract=off", "-fPIC", "-c", "fused_rvv_ops.c", "-o"])
+        .arg(out.join("b08.o")).status().unwrap().success());
+    assert!(Command::new(format!("{prefix}ar")).arg("rcs").arg(out.join("libb08.a"))
+        .arg(out.join("b08.o")).status().unwrap().success());
+    println!("cargo:rerun-if-changed=fused_rvv_ops.c");
+    println!("cargo:rerun-if-env-changed=AKARS_TOOLCHAIN_DIR");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=b08");
+    println!("cargo:rustc-link-lib=m");
 }

@@ -81,7 +81,6 @@ impl EncoderConfig {
     }
 }
 impl Tracker {
-    pub(crate) fn boundary(&self)->u64 {self.prev.now_us}
     pub fn new(config: EncoderConfig, initial: Reading) -> Result<Self, Fault> {
         if config
             .scale
