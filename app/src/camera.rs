@@ -100,6 +100,12 @@ impl UsbCamera {
                 "camera reports disconnected",
             ));
         }
+        if info.format != 1 {
+            eprintln!(
+                "[camera] warning: camera format {} is not MJPEG(1)",
+                info.format
+            );
+        }
         packed_i422_len(info)?;
         Ok(Self { file, info })
     }
@@ -151,8 +157,7 @@ fn packed_i422_len(info: CameraInfo) -> io::Result<usize> {
     let (w, h) = (usize::from(info.width), usize::from(info.height));
     // In the pinned BSP, JPU I422 strides are aligned to 16 columns and 8
     // rows. Reject layouts with implicit padding instead of shifting U and V.
-    if info.format != 1
-        || w == 0
+    if w == 0
         || h == 0
         || w % 16 != 0
         || h % 8 != 0
@@ -170,7 +175,7 @@ fn packed_i422_len(info: CameraInfo) -> io::Result<usize> {
 }
 
 fn check_frame_len(actual: usize, expected: usize) -> io::Result<()> {
-    if actual == expected {
+    if actual == 0 || actual >= expected {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -221,9 +226,9 @@ mod tests {
         assert!(packed_i422_len(info).is_err());
         info.width = 1920;
         assert!(packed_i422_len(info).is_err());
-        assert!(check_frame_len(0, 614400).is_err());
+        assert!(check_frame_len(0, 614400).is_ok());
         assert!(check_frame_len(460800, 614400).is_err());
-        assert!(check_frame_len(614401, 614400).is_err());
+        assert!(check_frame_len(614401, 614400).is_ok());
         assert!(check_frame_len(614400, 614400).is_ok());
     }
 

@@ -1926,7 +1926,14 @@ mod b08_alignment {
 }
 
 /// B08's red mask has one sample for each pair of adjacent I422 pixels.
-pub(crate) fn red_component(mask: &[u8], w: i32, h: i32, min_area: i32) -> Option<BucketResult> {
+pub(crate) fn red_components(
+    mask: &[u8],
+    w: i32,
+    h: i32,
+    min_area: i32,
+    regions: &mut Vec<BucketResult>,
+) -> Option<BucketResult> {
+    regions.clear();
     if !valid_shape(w, h, PlanarFormat::I422) {
         return None;
     }
@@ -1934,13 +1941,7 @@ pub(crate) fn red_component(mask: &[u8], w: i32, h: i32, min_area: i32) -> Optio
     if mask.len() != layout.sample_count() {
         return None;
     }
-    let b = components::largest(
-        layout.cw as usize,
-        layout.ch as usize,
-        layout.min_area_chroma(min_area),
-        |x, y| mask[y * layout.cw as usize + x] != 0,
-    )?;
-    Some(BucketResult {
+    let fullres = |b: BucketBox| BucketResult {
         area_ratio: b.area as f32 / mask.len() as f32,
         x: b.x * 2,
         y: b.y,
@@ -1948,7 +1949,15 @@ pub(crate) fn red_component(mask: &[u8], w: i32, h: i32, min_area: i32) -> Optio
         h: b.h,
         cx: b.x * 2 + b.w,
         cy: b.y + b.h / 2,
-    })
+    };
+    components::visit_components(
+        layout.cw as usize,
+        layout.ch as usize,
+        layout.min_area_chroma(min_area),
+        |x, y| mask[y * layout.cw as usize + x] != 0,
+        |b| regions.push(fullres(b)),
+    )
+    .map(fullres)
 }
 
 /// Reuse the same B08 red-only path used during inspection on scaled inputs.

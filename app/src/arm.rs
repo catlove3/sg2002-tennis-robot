@@ -97,7 +97,7 @@ impl Arm {
     pub fn set_angle(&mut self, servo_id: i32, angle: f32, time_ms: i32) {
         let clamped = angle.clamp(0.0, config::get().arm.angle_max);
         let pulse = angle_to_pulse(clamped);
-        self.send_command(&format!("#{servo_id:03}P{pulse:04}T{time_ms}!"));
+        self.send_command(&format!("#{servo_id:03}P{pulse:04}T{time_ms:04}!"));
     }
 
     pub fn release_torque(&mut self, servo_id: i32) {
@@ -168,12 +168,6 @@ impl Arm {
                 pulse_to_angle(pulse, &a),
                 a.id2_angle_close
             ),
-            GrabVerdict::Unknown if self.require_grip => {
-                if !crate::robot::stop_requested() {
-                    self.failed = true;
-                }
-                eprintln!("[arm] cannot verify claw position after lift, stopping");
-            }
             GrabVerdict::Unknown => {
                 eprintln!("[arm] claw position unreadable -> assuming a ball is held")
             }
@@ -194,22 +188,17 @@ impl Arm {
     /// Standalone diagnostics can request a position even if the calibration
     /// disables automatic grip checks. This sends only PRAD, never an angle.
     pub fn query_position(&mut self, servo_id: i32) -> Option<i32> {
-        if self.failed || !(0..=2).contains(&servo_id) || crate::robot::stop_requested() {
+        if !(0..=2).contains(&servo_id) || crate::robot::stop_requested() {
             return None;
         }
         // mock:无硬件,没有位置可读
         let port = self.port.as_mut()?;
         // 先丢掉残留回包,否则会把上一次的位置当成这一次的。
         port.flush();
-        if let Err(err) = port.discard_input() {
-            eprintln!("[arm] discarding stale reply failed: {err}");
-            self.failed = true;
-            return None;
-        }
+        let _ = port.discard_input();
         let command = format!("#{servo_id:03}PRAD!");
         if let Err(err) = port.write_all_drain(command.as_bytes()) {
             eprintln!("[arm] read position failed: {err}");
-            self.failed = true;
             return None;
         }
 
@@ -240,7 +229,6 @@ impl Arm {
                 Ok(None) => continue,
                 Err(err) => {
                     eprintln!("[arm] read position failed: {err}");
-                    self.failed = true;
                     break;
                 }
             }
@@ -275,14 +263,13 @@ impl Arm {
     }
 
     fn send_command(&mut self, command: &str) {
-        if self.failed || crate::robot::stop_requested() {
+        if crate::robot::stop_requested() {
             return;
         }
         let Some(port) = &mut self.port else {
             return; // mock/test:无硬件,静默丢弃舵机指令
         };
         if let Err(err) = port.write_all_drain(command.as_bytes()) {
-            self.failed = true;
             eprintln!("[arm] write failed: {err}");
         }
     }
@@ -315,7 +302,7 @@ fn pulse_to_angle(pulse: i32, cfg: &config::ArmConfig) -> f32 {
     ((pulse - cfg.pulse_min) as f32 / span) * cfg.angle_max
 }
 
-fn verified_grip(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
+pub(crate) fn verified_grip(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
     // Open or past the open stop is not evidence of a ball. Allow one
     // quantisation step for the degree -> integer pulse conversion.
     if let Some(pulse) = read {

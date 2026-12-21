@@ -35,6 +35,7 @@ export LD_LIBRARY_PATH="$AKARS_CMODEL_DIR/lib:${LD_LIBRARY_PATH:-}"
 (cd app && cargo test --locked --lib --features cmodel)
 (cd app && cargo test --locked --test uart --features cmodel)
 (cd wifi && cargo test --locked)
+(cd core && cargo test --locked --lib)
 ```
 
-单球 link01 版通过 179 项测试，其中应用 164 项、串口 10 项、配套服务 5 项。
+十球版通过 321 项测试，其中控制库 136 项、应用 177 项、串口 3 项、配套服务 5 项。

@@ -1,22 +1,25 @@
-# SG2002 网球机器人 · 一米单球初赛
+# SG2002 网球机器人 · 十球决赛
 
-2026 年 AI 原点杯清华大学校内赛。此分支保存 12 月 17 日的单球任务，十球决赛见 [main](https://github.com/catlove3/sg2002-tennis-robot/tree/main)。
+2026 年 AI 原点杯清华大学校内赛亚军队伍的十球程序。默认分支保存 12 月 20 日倒数第二次写卡的 **far60** 版本。单球程序见 [初赛分支](https://github.com/catlove3/sg2002-tennis-robot/tree/%E5%88%9D%E8%B5%9B)。
 
-## 两个单球版本
+## 比赛配置
 
-| 时间 | 程序与配置 | 可核对的内容 |
-| --- | --- | --- |
-| 12 月 17 日 13:38 | [R09 link01](reference/prelim.elf) · [参数](config/race.toml) · [标定](config/pilot.toml) | 本分支完整源码与写卡程序配套，启动模式为手动待机 |
-| 切换到十球之前 | [实卡备份](archive/pre-ten/) | 单独保留最后读到的单球程序、参数、标定和自动启动模式。未找到这次修改的完整源码 |
+场地二，2.4 米见方，十球一桶。车从左下角朝上出发，目标桶在左上角。每次启动都从同一份 [prior.toml](config/prior.toml) 读取起点、朝向、球和桶的位置。坐标原点在左上角，单位为毫米。
 
-两份程序的摘要不同。现有记录无法确定正式参赛录像使用了哪一份。请按版本配套查阅，尤其注意抓取角度和行进速度的差别。
+| 参数 | 实际设置 |
+| --- | --- |
+| 直行速度 | 基础 PWM 缩放为 50。追球或回桶时，左右轮指令都达到 90 才提升到 60 |
+| 远处红桶 | 红色连通域至少 400 像素，投影面积占比下限 0.0012，已知场地估距上限 3.40 米 |
+| 启动 | [自动运行](config/race.mode)，机械臂与电机标定见 [pilot.toml](config/pilot.toml)，比赛参数见 [race.toml](config/race.toml) |
 
-## 读代码
+**实车记录**　这版曾在抓起球后出现原地抖动，原因未确认。此快照保留当时的控制逻辑，没有合入最后一次写卡的 65 档修改。
 
-1. [任务入口](app/src/robot/prelim.rs) 读取参数，初始化相机、TPU、底盘和机械臂。
-2. [单球控制](app/src/robot/prelim/plan.rs) 的 `out` 负责追球，`home` 负责抓球后向左找桶并投放。轮速和运动估计参与转向。
-3. [模型 07](model/p2_07_near_cal.cvimodel) 和 [视觉推理](app/src/b08_infer.rs) 配套使用。
+## 代码入口
 
-[构建、测试和文件校验](BUILD.md) · [全部文件摘要](SHA256SUMS)
+- [决赛流程](app/src/robot/prelim/finals.rs) 读取场地文件，连接相机、TPU、编码器和机械臂。
+- [十球控制](app/src/robot/prelim/hunt.rs) 中的 `step_seek`、`step_chase`、`step_return` 分别负责找球、追球和回桶。`drive_scale` 决定直行速度。
+- [照片标点工具](courts/photo.html) 可下载后用浏览器打开，标记场地四角、车、桶和球，生成新的场地文件。另存有赛场原图的 [场地一](courts/field1.toml) 和 [场地二](courts/field2.toml) 布局。后者从右下出发，与本次写卡的起点不同。
 
-源码取自初赛提交 `081739a878d1b2a03de977b431407dd11ffaeb85` 对应的 `link01` 构建目录。原目录复编的 ELF 主体与 13:38 写卡程序逐字节一致。
+[构建、测试和校验](BUILD.md) · [原卡程序](reference/prelim.elf) · [全部文件摘要](SHA256SUMS)
+
+原提交为 `234e2ee89d5f783ef2264a9cc5326c85bee48211`。本分支保存组装后的 Rust 工程、模型和实际写卡配置。在原构建目录复编，ELF 主体与写卡程序逐字节一致。

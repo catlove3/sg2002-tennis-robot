@@ -7,5 +7,5 @@
 linker = "scripts/linker.sh"
 rustflags = [
   "-C", "target-feature=-crt-static",
-  "-C", "link-arg=-Wl,--dynamic-linker=/lib/ld-musl-riscv64v0p7_xthead.so.1",
+  "-C", "link-arg=-Wl,--dynamic-linker=/lib/ld-musl-riscv64-prelim-r09.so.1",
 ]

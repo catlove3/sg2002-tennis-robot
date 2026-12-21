@@ -19,6 +19,7 @@ name = "qbg_detect"
 required-features = ["qbg-lab"]
 
 [dependencies]
+tennis_route = { package = "tennis-route-core", path = "../core" }
 court-predict = { path = "../kalman" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -28,7 +29,6 @@ zune-core = "0.5"
 zune-jpeg = "0.5"
 toml = "0.8"
 
-[dev-dependencies]
 libc = "0.2"
 
 [profile.release]

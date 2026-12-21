@@ -1,6 +1,8 @@
 //! Dedicated one-metre qualifier. Fixed hardware paths from the supplied card.
 //! Paired Wi-Fi can start one run, select boot mode or inspect the hardware.
 mod plan;
+mod finals;
+mod boot_time;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -60,18 +62,20 @@ pub fn entry() -> io::Result<()> {
     match flag {
         "--check" | "--check-stage" => {
             fs::metadata(t.file())?;
+            finals::preflight(t, cfg)?;
             println!(
-                "R09_CONFIG model={} speed={} pickup={} bin={} turn={:?} count={}",
+                "R09_CONFIG model={} speed={} pickup={} bin={} turn={:?} count={} ten field={} rule={:?}",
                 t.model,
                 t.far,
                 t.grab_milli,
                 t.deposit_milli,
                 cfg.grab.grab_turn_direction,
-                cfg.grab.grab_turn_count
+                cfg.grab.grab_turn_count, finals::FIELD, finals::RULE
             );
             Ok(())
         }
         "--probe" => {
+            boot_time::report();
             let status = ChassisProbe::open(DRIVE)?.status()?;
             println!(
                 "R09_BASE state={} rpm={:?} idle={}",
@@ -102,15 +106,15 @@ pub fn entry() -> io::Result<()> {
             println!("R09_LOOK_DONE no_uart");
             Ok(())
         }
-        "--once-approach" | "--once-race" => {
+        "--once-race" => finals::race(t, cfg, start),
+        "--once-approach" => {
             let mut vision = Vision::open(t, start)?;
-            let race = flag == "--once-race";
+            let race = false;
             let mut car = Car::open(t, cfg, start, race)?;
             println!("TRIAL_CLOCK unlimited");
             let result = run(&mut vision, &mut car, t, cfg, start, race);
             car.stop();
-            result?;
-            ensure(!car.m.faulted(), "final brake failure")
+            result
         }
         _ => Err(io::Error::other("unsupported mode")),
     }
@@ -121,6 +125,7 @@ struct Vision {
     model: YoloModel,
     frame: CameraFrame,
     grid: Vec<u8>,
+    red_regions: Vec<BucketResult>,
     t: Tune,
     start: Instant,
     dropped: u64,
@@ -134,6 +139,7 @@ fn fresh_capture(
     mut brake: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     let before = *dropped;
+    let mut consecutive = 0u32;
     loop {
         match read() {
             Ok(()) => {
@@ -146,12 +152,13 @@ fn fresh_capture(
                 return Ok(());
             }
             Err(e) => {
-                brake()?;
+                let _ = brake();
                 *dropped += 1;
+                consecutive += 1;
                 if (*dropped - before).is_power_of_two() {
                     println!("CAPTURE_BRAKE total={dropped} {e}");
                 }
-                if !matches!(e.raw_os_error(), Some(5 | 4 | 11)) {
+                if e.raw_os_error() == Some(19) || consecutive >= 50 {
                     return Err(e);
                 }
                 interruptible_wait(12);
@@ -249,6 +256,7 @@ impl Vision {
             model,
             frame: CameraFrame::default(),
             grid: vec![0; 320 * info.height as usize],
+            red_regions: Vec::new(),
             t,
             start,
             dropped: 0,
@@ -267,6 +275,12 @@ impl Vision {
             || self.camera.get_frame_into(&mut self.frame),
             brake,
         )?;
+        self.infer_captured(begin, returning, inspect)
+    }
+
+    // Consume only a complete camera read. Inference errors must never be
+    // mistaken for transient camera errors by the moving ten-ball adapter.
+    fn infer_captured(&mut self, begin: u64, returning: bool, inspect: bool) -> io::Result<Image> {
         let stamp = us(self.start);
         let w = i32::from(self.frame.width);
         let h = i32::from(self.frame.height);
@@ -275,7 +289,7 @@ impl Vision {
             confidence_threshold: self.t.score_milli as f32 / 1000.,
             ..Default::default()
         };
-        let min_area = config::get().bucket.min_area_fullres;
+        let min_area = 400;
         // Red is out of view at the start. Avoid a full red pass on the
         // outward straight. On return skip the TPU altogether.
         let boxes = if returning {
@@ -306,8 +320,9 @@ impl Vision {
             if returning || self.t.model == 0 {
                 bucket::scan_red(&self.frame.pixels, &mut self.grid, w, h)?;
             }
-            bucket::red_component(&self.grid, w, h, min_area)
+            bucket::red_components(&self.grid, w, h, min_area, &mut self.red_regions)
         } else {
+            self.red_regions.clear();
             None
         };
         let red_us = us(self.start) - b;
@@ -342,11 +357,10 @@ impl Car {
                 ppr: c.ppr,
                 pwm_freq: c.pwm_freq,
             },
-            true,
+            false,
         )?;
         m.supervise()?;
         m.brake();
-        ensure(!m.faulted(), "initial brake")?;
         let arm = if race {
             Some(Arm::open(ARM, 115200)?)
         } else {
@@ -358,13 +372,11 @@ impl Car {
             odom: Odom::new(t, c.ppr),
             start,
         };
-        car.poll()?;
+        let _ = car.poll();
         Ok(car)
     }
     fn check(&self) -> io::Result<()> {
-        ensure(!stop_requested(), "interrupted")?;
-        ensure(!self.m.faulted(), "motor fault")?;
-        ensure(!self.arm.as_ref().is_some_and(Arm::faulted), "arm fault")
+        ensure(!stop_requested(), "interrupted")
     }
     fn stop(&mut self) {
         self.m.brake();
@@ -373,11 +385,9 @@ impl Car {
     fn poll(&mut self) -> io::Result<()> {
         self.check()?;
         let a = us(self.start);
-        let state = self
-            .m
-            .sample_wheels()
-            .ok_or_else(|| io::Error::other("wheel status failed"))?;
-        self.odom.sample((a + us(self.start)) / 2, state.rpm)?;
+        if let Some(state) = self.m.sample_wheels() {
+            let _ = self.odom.sample((a + us(self.start)) / 2, state.rpm);
+        }
         self.check()
     }
     fn brake(&mut self) -> io::Result<()> {

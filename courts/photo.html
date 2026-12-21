@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>决赛 · 照片标点</title>
+<style>
+* { box-sizing:border-box }
+body { margin:auto; max-width:1440px; padding:20px; color:#14332e; background:#f4f6ee; font:16px/1.5 system-ui,sans-serif }
+header,nav { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+h1 { margin:0 auto 0 0; font-size:23px }
+label,a,button { background:#08604c; color:white; padding:9px 15px; font:inherit; font-weight:600; text-decoration:none; border:0; border-radius:7px; cursor:pointer }
+button { background:#d9e7dd; color:#164e43 }
+:disabled { opacity:.5; cursor:default }
+main { display:grid; grid-template-columns:minmax(0,1fr) 285px; gap:16px; margin-top:16px }
+section { display:grid; align-self:start; place-items:center; min-height:48vh; background:#142a26; color:white; border-radius:10px }
+canvas { max-width:100%; max-height:74vh; cursor:crosshair; touch-action:manipulation }
+aside { padding:16px; border-radius:10px; background:white }
+strong { font-size:19px }
+ol { padding-left:23px; line-height:1.85 }
+p,ol { color:#47615a; font-size:14px }
+pre { margin:0; font:14px/1.4 monospace; user-select:all }
+#save { display:block; text-align:center }
+#save[hidden] { display:none }
+@media(max-width:820px) {
+  body { padding:10px }
+  main { grid-template-columns:1fr; gap:8px; margin-top:10px }
+  section { min-height:28vh }
+  canvas { max-height:57vh }
+  h1 { width:100%; font-size:19px }
+}
+</style>
+<header>
+  <h1>决赛 · 2.4 米方场标点</h1>
+  <nav>
+    <label>打开照片<input type="file" accept="image/*" id="file" hidden></label>
+    <button id="undo" disabled>撤销</button>
+    <button id="clear" disabled>重标</button>
+  </nav>
+</header>
+<main>
+  <section>
+    <span id="empty">选择全场照片，或粘贴截图</span>
+    <canvas hidden></canvas>
+  </section>
+  <aside>
+    <strong id="step" aria-live="polite">拍全四角，尽量从高处拍摄</strong>
+    <ol>
+      <li>沿内墙地面依次点左上、右上、右下、左下角。</li>
+      <li>点轮轴中点在地面的投影，再点车头正前方较远的地面。</li>
+      <li>点红桶底面中心。此时即可下载，也可继续点每颗球的着地点，顺序不限。</li>
+    </ol>
+    <a id="save" download="prior.toml" hidden>下载 prior.toml</a>
+    <p>照片仅在本机处理。坐标以左上角为原点，单位为毫米。车头向上为 0°，顺时针为正。</p>
+    <pre id="plan"></pre>
+  </aside>
+</main>
+<script>
+// Express the photo in the basis of the two adjoining edges at A.
+// The fourth vertex C fixes the two perspective terms of the homography.
+function arenaTransform([a, b, c, d]) {
+  const delta = p => [p[0] - a[0], p[1] - a[1]]
+  const cross = ([x, y], [u, v]) => x*v - y*u
+  const right = delta(b), down = delta(d), det = cross(right, down)
+  const basis = p => [cross(delta(p), down)/det, cross(right, delta(p))/det]
+  const [r, s] = basis(c)
+  const g = (s-1)/r, h = (r-1)/s
+  return p => {
+    const [u, v] = basis(p)
+    const scale = 2400 / (1 + g*u + h*v)
+    return [scale * (1+g)*u, scale * (1+h)*v]
+  }
+}
+
+function makePlan(points) {
+  const [axle, forward, bin, ...balls] = points.slice(4).map(arenaTransform(points))
+  const dx = forward[0]-axle[0], dy = forward[1]-axle[1]
+  const yaw = Math.atan2(dx, -dy) * 180 / Math.PI
+  const side = dx*(1200-axle[1]) - dy*(1200-axle[0]) > 0 ? 'right' : 'left'
+  const mm = p => p.map(Math.round).join(', ')
+  return [
+    'frame = arena',
+    'start = ' + mm(axle),
+    'start_yaw = ' + yaw.toFixed(1),
+    'search_first = ' + side,
+    'order_weight = 0',
+    'bin = ' + mm(bin),
+    ...balls.map(p => 'ball = ' + mm(p))
+  ].join('\n') + '\n'
+}
+
+const el = id => document.getElementById(id)
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d')
+const image = new Image(), points = []
+const prompts = ['左上角', '右上角', '右下角', '左下角', '轮轴中点', '车头正前方地面', '红桶底面中心']
+const labels = ['A', 'B', 'C', 'D', '车', '前', '桶']
+
+function render() {
+  const n = points.length
+  el('undo').disabled = el('clear').disabled = !n
+  el('step').textContent = n < 7 ? '请点' + prompts[n] :
+    n < 17 ? '已标 ' + (n-7) + ' 球，可继续点球' : '已标完 10 球'
+  const plan = n >= 7 ? makePlan(points) : ''
+  el('plan').textContent = plan
+  el('save').hidden = !plan
+  el('save').href = 'data:text/plain;charset=utf-8,' + encodeURIComponent(plan)
+
+  const radius = Math.max(canvas.width, canvas.height) / 65
+  ctx.drawImage(image, 0, 0)
+  ctx.strokeStyle = '#fff'
+  ctx.lineWidth = radius/6
+  ctx.beginPath()
+  points.slice(0,4).forEach(p => ctx.lineTo(...p))
+  if (n >= 4) ctx.closePath()
+  if (n >= 6) {
+    ctx.moveTo(...points[4])
+    ctx.lineTo(...points[5])
+  }
+  ctx.stroke()
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.font = 'bold ' + radius + 'px sans-serif'
+  points.forEach(([x,y],i) => {
+    ctx.beginPath()
+    ctx.arc(x, y, radius, 0, Math.PI*2)
+    ctx.fillStyle = i < 4 ? '#1367af' : i < 6 ? '#007859' : i === 6 ? '#c63028' : '#19342e'
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = '#fff'
+    ctx.fillText(labels[i] || i-6, x, y)
+  })
+}
+
+function openPhoto(file) {
+  image.src = URL.createObjectURL(file)
+}
+image.onload = () => {
+  URL.revokeObjectURL(image.src)
+  el('empty').hidden = true
+  canvas.hidden = false
+  canvas.width = image.naturalWidth
+  canvas.height = image.naturalHeight
+  points.length = 0
+  render()
+}
+el('file').onchange = e => openPhoto(e.target.files[0])
+document.onpaste = e => {
+  if (e.clipboardData.files.length) openPhoto(e.clipboardData.files[0])
+}
+canvas.onclick = e => {
+  if (points.length === 17) return
+  const r = canvas.getBoundingClientRect()
+  points.push([(e.clientX-r.left)*canvas.width/r.width, (e.clientY-r.top)*canvas.height/r.height])
+  render()
+}
+el('undo').onclick = () => { points.pop(); render() }
+el('clear').onclick = () => { points.length = 0; render() }
+</script>
+</html>

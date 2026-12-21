@@ -1,0 +1,16 @@
+frame = arena
+start = 250, 2150
+start_yaw = up
+search_first = right
+order_weight = 0
+bin = 250, 250
+ball = 1900, 1900
+ball = 1200, 1900
+ball = 500, 1900
+ball = 2150, 1200
+ball = 1675, 1200
+ball = 725, 1200
+ball = 250, 1200
+ball = 1900, 500
+ball = 1200, 500
+ball = 500, 500

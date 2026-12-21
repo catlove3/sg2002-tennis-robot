@@ -9,6 +9,9 @@ publish = false
 name = "tennis_route"
 path = "src/lib.rs"
 
+[features]
+sweep = []
+
 [workspace]
 
 [profile.release]

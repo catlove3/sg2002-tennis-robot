@@ -17,6 +17,7 @@ dependencies = [
  "image",
  "libc",
  "serde",
+ "tennis-route-core",
  "tokio",
  "toml",
  "zune-core",

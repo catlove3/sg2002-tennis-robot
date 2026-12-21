@@ -74,7 +74,9 @@ fn calibrated_grid_area_is_in_camera_coordinates() {
     for y in 100..200 {
         mask[320 * y + 100..320 * y + 200].fill(1);
     }
-    let b = bucket::red_component(&mask, 640, 360, 1000).unwrap();
+    let mut regions = Vec::new();
+    let b = bucket::red_components(&mask, 640, 360, 1000, &mut regions).unwrap();
+    assert_eq!(regions, [b]);
     assert_eq!((b.cx, b.cy, b.w, b.h), (300, 150, 200, 100));
     assert!((b.area_ratio - 20_000. / 230_400.).abs() < 1e-6);
 }
@@ -400,19 +402,34 @@ fn transient_camera_failures_brake_and_resume_on_first_good_frame() {
 }
 
 #[test]
-fn device_removal_and_failed_brake_propagate() {
-    for (errno, failed_brake) in [(19, false), (5, true)] {
-        let mut count = 0;
-        let mut calls = 0;
-        let result = fresh_capture(
-            &mut count,
-            || {
-                calls += 1;
-                Err(io::Error::from_raw_os_error(errno))
-            },
-            || ensure(!failed_brake, "brake failed"),
-        );
-        assert!(result.is_err());
-        assert_eq!(calls, 1);
-    }
+fn device_removal_propagates_and_failed_brake_does_not_abort_retry() {
+    let mut count = 0;
+    let mut calls = 0;
+    let result = fresh_capture(
+        &mut count,
+        || {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(19))
+        },
+        || Ok(()),
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+
+    let mut count = 0;
+    let mut calls = 0;
+    let result = fresh_capture(
+        &mut count,
+        || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(5))
+            } else {
+                Ok(())
+            }
+        },
+        || ensure(false, "brake failed"),
+    );
+    assert!(result.is_ok());
+    assert_eq!(calls, 3);
 }
