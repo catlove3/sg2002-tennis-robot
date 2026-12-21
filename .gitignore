@@ -1,0 +1,12 @@
+target/
+app/toolchains/*
+!app/toolchains/tpu-sdk-sg200x
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.ext4
+*.img
+*.log
+.tls/

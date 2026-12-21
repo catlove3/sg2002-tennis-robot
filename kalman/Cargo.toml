@@ -1,0 +1,11 @@
+[package]
+name = "court-predict"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tennis_route = { package = "tennis-route-core", path = "../core" }
+
+[profile.release]
+overflow-checks = true

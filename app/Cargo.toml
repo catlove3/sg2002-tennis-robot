@@ -1,0 +1,37 @@
+[package]
+name = "akars"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone crate: it ships its own toolchain, .cargo/config and Cargo.lock and
+# is built in isolation by scripts/build.sh. Declaring it a workspace root keeps
+# cargo from walking up into the enclosing repo when the tree is nested.
+[workspace]
+
+[features]
+# Exercise the same CVI tensor ABI on x86-64 with Sophgo's offline simulator.
+cmodel = []
+# Offline gate4 export validation, opt-in even on RISC-V. No motor controls.
+qbg-lab = []
+
+[[example]]
+name = "qbg_detect"
+required-features = ["qbg-lab"]
+
+[dependencies]
+court-predict = { path = "../kalman" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde = { version = "1.0.228", features = ["derive"] }
+tokio = { version = "1.52.3", features = ["net", "rt-multi-thread", "time"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zune-core = "0.5"
+zune-jpeg = "0.5"
+toml = "0.8"
+
+[dev-dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+overflow-checks = true
